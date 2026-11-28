@@ -421,7 +421,7 @@ For any other OS you have to currently [build](#building) the plugin yourself.
 
 This plugin is built using the [meson](https://mesonbuild.com/) build system. The meson version has to be >= 0.61. GStreamer 1.20 or newer is required.
 
-As a first step install Basler pylon according to your platform. Downloads are available at: [Basler software downloads](https://www.baslerweb.com/en/downloads/software-downloads/#type=pylonsoftware;language=all;version=all)
+As a first step install Basler pylon according to your platform. Downloads are available at: [Basler software downloads](https://www.baslerweb.com/en/downloads/software/?downloadCategory.values.label.data=pylon#type=pylonsoftware;language=all;version=all)
 
 The supported pylon versions on the different platforms are:
 
@@ -445,10 +445,10 @@ version in three places that stay in sync:
 - Debian package `Version` suffix `+pylon<build-time>` (visible in the `.deb`
   filename, e.g. `gst-plugin-pylon_1.1.0+pylon26.10.1_arm64.deb`)
 
-Inspect them with:
+Inspect them with (packages land in the parent of the source tree):
 
 ```
-dpkg-deb -f gst-plugin-pylon_*.deb Version Depends Pylon-Built-Against
+dpkg-deb -f ../gst-plugin-pylon_*.deb Version Depends Pylon-Built-Against
 ```
 
 Installing Basler pylon SDK will also install the Basler pylon viewer. You should use this tool to verify, that the cameras work properly in your system and to learn about the their features.
@@ -563,16 +563,23 @@ PYLON_PKG_VERSION=7.4.0 sudo tools/register_pylon_from_tree.sh /path/to/pylon_sd
 Inspect a built package with:
 
 ```
-dpkg-deb -f gst-plugin-pylon_*.deb Version Depends Pylon-Built-Against
+dpkg-deb -f ../gst-plugin-pylon_*.deb Version Depends Pylon-Built-Against
 ```
 
 `dpkg-buildpackage` needs a dpkg `pylon` package (Build-Depends is unversioned;
 runtime Depends use the build-time Version). A tree at `PYLON_ROOT` is not
 enough by itself.
 
-Install the official `pylon` Debian package (installed under `/opt/pylon`, with
-`codemeter` optional unless required by licensed features), **or** register a
-local SDK archive as a stub package:
+Install the official `pylon` Debian package first (SDK lands under `/opt/pylon`;
+`codemeter` is optional unless required by licensed features). Download it from
+[Basler software downloads](https://www.baslerweb.com/en/downloads/software/?downloadCategory.values.label.data=pylon#type=pylonsoftware;language=all;version=all)
+(pylon for Linux → `.deb`), then:
+
+```
+sudo apt install ./pylon_*.deb
+```
+
+**Or** register a local SDK archive as a stub package:
 
 ```
 # tarball must contain a top-level pylon/ directory (sudo tar -czf ... -C /opt pylon)
@@ -590,17 +597,25 @@ sudo apt-get install cmake meson ninja-build debhelper dh-python fakeroot pkg-co
                      python3 python3-dev python3-gi
 ```
 
-Prepare the build setup ( from main project folder ):
+Prepare the build setup (from the repository root). Debian packaging metadata
+lives under `packaging/`; `dpkg-buildpackage` expects a `./debian` directory:
 
 ```
-ln -sfn packaging/debian
+ln -sfn packaging/debian debian
 tools/patch_deb_changelog.sh
 ```
 
-Build the debian packages
+Build the debian packages:
 
 ```
 PYLON_ROOT=/opt/pylon dpkg-buildpackage -us -uc -rfakeroot
+```
+
+Packages are written next to the source tree (the parent directory):
+
+```
+ls -1 ../gst-plugin-pylon_*.deb ../gst-plugin-pylon-dev_*.deb ../python3-pygstpylon_*.deb
+dpkg-deb -f ../gst-plugin-pylon_*.deb Version Depends Pylon-Built-Against
 ```
 
 The package build uses the system Meson/Ninja packages (no pip bootstrap) and runs
@@ -664,7 +679,8 @@ git clone --depth 1 --branch v1.1.0 \
   https://github.com/basler/gst-plugin-pylon.git
 cd gst-plugin-pylon
 
-ln -sfn packaging/debian
+# Debian packaging metadata lives under packaging/; dpkg expects ./debian
+ln -sfn packaging/debian debian
 tools/patch_deb_changelog.sh
 ```
 
@@ -683,7 +699,7 @@ On pylon 7.4.0 that yields a name like
 `gst-plugin-pylon_1.1.0+pylon7.4.0-1~<L4T>_arm64.deb` with
 `Depends: pylon (= 7.4.0)`.
 
-The `.deb` files are written to the parent directory. Install them with:
+Packages are written next to the source tree (the parent directory). Install them with:
 
 ```
 sudo apt-get install ../gst-plugin-pylon_*.deb \
