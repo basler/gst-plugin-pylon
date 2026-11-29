@@ -174,20 +174,25 @@ rate, then disable, in API order).
 Loading a user set clears earlier explicit rate and switch ownership.
 [GStreamer negotiation](https://gstreamer.freedesktop.org/documentation/additional/design/negotiation.html)
 
-### Migrating from 1.x
+### Migrating from 1.1.0
 
-Most `gst-launch-1.0` and application pipelines keep working. Behavioral
-differences that matter:
+This section is for users upgrading from the released **1.1.0** line to
+**2.0.0**. Most `gst-launch-1.0` and application pipelines keep working.
+Differences that matter:
 
-| Topic | 1.x | 2.0 |
+| Topic | 1.1.0 | 2.0.0 |
 |---|---|---|
-| Free-run frame rate | Caps always overwrite the camera rate | Caps still program free-run unless the limiter was **explicitly activated** (`cam::` or PFS with Enable on). Then fixed caps must agree or negotiation fails with a warning |
+| Free-run frame rate | Caps always overwrite the camera rate | Caps still program free-run unless the limiter was **explicitly activated** (`cam::` or a PFS that leaves Enable on). Then fixed caps must agree or negotiation fails with a warning |
 | Hardware trigger + caps | Caps also programmed the limiter | Caps are nominal; leave the limiter off (or disable it after a PFS/user set) |
 | `cam::AcquisitionFrameRate*` | Hidden on purpose | Exposed. Use caps for ordinary free-run; use `cam::` for an explicit limit or trigger safety ceiling |
 | `GstPylonMeta.block_id` | Image number | Transport BlockID (image number only as fallback) |
 | Buffer PTS | Dequeue time | Frame arrival time |
-| `gst-inspect-1.0` | Probed limits | Read-only by default (`GST_PYLON_PROBE_LIMITS=1` to probe) |
-| Feature caches | Shared camera/stream key in early 2.0 builds | Distinct keys; first warm inspect after upgrade may rebuild caches once |
+| `gst-inspect-1.0` | Probed feature limits | Read-only by default (`GST_PYLON_PROBE_LIMITS=1` to probe) |
+| Feature caches | Per-version files under `~/.cache/gstpylon` | Still separate camera and stream caches; the first run after upgrade rebuilds them (one cold start) |
+
+New in 2.0.0 that 1.1.0 pipelines can ignore until needed:
+`grab-timeout`, `auto-reconnect`, `execute-command`, and
+`max-pending-frames` (default remains `1`).
 
 For automated drop-in checks see [A/B Backwards-Compatibility Proof](#ab-backwards-compatibility-proof-v110-vs-v200).
 
@@ -1080,11 +1085,11 @@ PYLON_ROOT=/opt/pylon python3 tests/compat/bench_ab_v1_vs_v2.py --v2-build build
 PYLON_ROOT=/opt/pylon python3 tests/compat/bench_ab_v1_vs_v2.py --v2-build build --serial <SERIAL_1> --serial <SERIAL_2>
 ```
 
-The camera and stream grabber have separate feature and inspection cache files.
-Existing v2 development caches rebuild once. If every restart is cold, run
-with `GST_DEBUG=pylonsrc:2` as the service user. Cache-write warnings include
-the failed path and the filesystem error. Check that this user can write to
-`$XDG_CACHE_HOME/gstpylon` (normally `~/.cache/gstpylon`).
+The camera and stream grabber keep separate feature and inspection cache
+files under `$XDG_CACHE_HOME/gstpylon` (normally `~/.cache/gstpylon`). After
+upgrading from 1.1.0, the first start rebuilds those caches once. If every
+restart stays cold, run with `GST_DEBUG=pylonsrc:2` as the service user.
+Cache-write warnings include the failed path and the filesystem error.
 
 For physical USB3/GigE, line-scan, and Jetson NVMM release verification, see [tests/compat/HARDWARE_SIGNOFF.md](tests/compat/HARDWARE_SIGNOFF.md).
 
