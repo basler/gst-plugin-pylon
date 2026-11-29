@@ -1076,12 +1076,10 @@ log_error:
   g_error_free(error);
 
 error_after_start:
-  {
+  if (self->session) {
     GError* stop_error = NULL;
-    if (self->session) {
-      self->session->Stop(&stop_error);
-      g_clear_error(&stop_error);
-    }
+    self->session->Stop(&stop_error);
+    g_clear_error(&stop_error);
   }
 
 error:

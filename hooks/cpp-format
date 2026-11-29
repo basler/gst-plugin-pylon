@@ -11,12 +11,14 @@ if [ "$file" = "" ]; then
     exit 1
 fi
 
-version=`clang-format --version 2>/dev/null`
-if test "x$version" = "x"; then
+# Prefer clang-format-18 to match Ubuntu 24.04 CI; fall back to clang-format.
+if command -v clang-format-18 >/dev/null 2>&1; then
+  CLANG_INDENT=clang-format-18
+elif command -v clang-format >/dev/null 2>&1; then
+  CLANG_INDENT=clang-format
+else
   echo "Did not find clang-format, please install it before continuing."
   exit 1
-else
-  CLANG_INDENT=clang-format
 fi
 
 echo "--Formatting ${file}--"

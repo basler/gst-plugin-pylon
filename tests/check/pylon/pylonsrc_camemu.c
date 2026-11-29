@@ -228,7 +228,8 @@ GST_START_TEST(test_pylonsrc_trigger_nominal_caps) {
         "pylonsrc name=src device-serial-number=" EMU_SERIAL
         " cam::TriggerMode-FrameStart=On cam::TriggerSource-FrameStart=Software"
         " cam::AcquisitionFrameRateEnable=false ! video/x-raw,format=GRAY8,"
-        "width=640,height=480,framerate=%d/1 ! fakesink async=false", rates[i]);
+        "width=640,height=480,framerate=%d/1 ! fakesink async=false",
+        rates[i]);
     GError *error = NULL;
     GstElement *pipeline = gst_parse_launch(description, &error);
     GstElement *src;
@@ -248,7 +249,8 @@ GST_START_TEST(test_pylonsrc_trigger_nominal_caps) {
     } while (!caps && g_get_monotonic_time() < deadline);
     fail_unless(caps != NULL);
     fail_unless(gst_structure_get_fraction(gst_caps_get_structure(caps, 0),
-                                           "framerate", &numerator, &denominator));
+                                           "framerate", &numerator,
+                                           &denominator));
     fail_unless_equals_int(numerator, rates[i]);
     fail_unless_equals_int(denominator, 1);
     gst_child_proxy_get(GST_CHILD_PROXY(src), "cam::AcquisitionFrameRateEnable",
@@ -264,14 +266,14 @@ GST_START_TEST(test_pylonsrc_trigger_nominal_caps) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
-  GError* error = NULL;
-  gchar* dir = g_dir_make_tmp("gstpylon-fps-XXXXXX", &error);
-  gchar* path;
+  GError *error = NULL;
+  gchar *dir = g_dir_make_tmp("gstpylon-fps-XXXXXX", &error);
+  gchar *path;
   /* 0: unrelated settings. 1: Enable on, no rate (caps program rate).
    * 2: activated 25 fps vs mismatched caps (fail). 3: Viewer-style Enable
    * off + dormant rate (caps still win). 4: rate-only PFS activates and
    * conflicts with mismatched caps. */
-  const gchar* records[] = {
+  const gchar *records[] = {
       "# AcquisitionFrameRate in a comment is not a setting\nWidth\t640\n",
       "AcquisitionFrameRateEnable\t1\n",
       "AcquisitionFrameRateEnable\t1\nAcquisitionFrameRate\t25\n",
@@ -282,9 +284,9 @@ GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
   path = g_build_filename(dir, "settings.pfs", NULL);
   for (guint i = 0; i < G_N_ELEMENTS(records); i++) {
     GstElement *pipeline, *src;
-    GstBus* bus;
-    GstMessage* msg;
-    gchar* contents = g_strconcat("# {05D8C294-F295-4dfb-9D01-096BD04049F4}\n",
+    GstBus *bus;
+    GstMessage *msg;
+    gchar *contents = g_strconcat("# {05D8C294-F295-4dfb-9D01-096BD04049F4}\n",
                                   records[i], NULL);
     fail_unless(g_file_set_contents(path, contents, -1, &error));
     g_free(contents);
@@ -302,14 +304,14 @@ GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
                                      GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
     fail_unless(msg != NULL);
     if (i == 2 || i == 4) {
-      gchar* debug = NULL;
+      gchar *debug = NULL;
       fail_unless(GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR);
       gst_message_parse_error(msg, &error, &debug);
       fail_unless(
           g_error_matches(error, GST_CORE_ERROR, GST_CORE_ERROR_NEGOTIATION));
-      fail_unless(strstr(error->message, "30000/1001") &&
-                      strstr(error->message, "PFS"),
-                  "%s", error->message);
+      fail_unless(
+          strstr(error->message, "30000/1001") && strstr(error->message, "PFS"),
+          "%s", error->message);
       g_clear_error(&error);
       g_free(debug);
     } else {
@@ -335,14 +337,14 @@ GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_caps_owned_ntsc_framerate) {
-  GError* error = NULL;
-  GstElement* pipeline = gst_parse_launch(
+  GError *error = NULL;
+  GstElement *pipeline = gst_parse_launch(
       "pylonsrc name=src device-serial-number=" EMU_SERIAL
       " num-buffers=2 ! video/x-raw,format=GRAY8,width=640,height=480,"
       "framerate=24000/1001 ! fakesink",
       &error);
-  GstBus* bus;
-  GstMessage* msg;
+  GstBus *bus;
+  GstMessage *msg;
   fail_unless(pipeline != NULL && error == NULL);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
   bus = gst_element_get_bus(pipeline);
@@ -363,32 +365,34 @@ GST_START_TEST(test_pylonsrc_explicit_rate_enables_limiter) {
   gboolean enabled = TRUE;
   gdouble rate = 0;
   gst_child_proxy_set(children, "cam::AcquisitionFrameRateEnable", FALSE, NULL);
-  gst_child_proxy_get(children, "cam::AcquisitionFrameRateEnable", &enabled, NULL);
+  gst_child_proxy_get(children, "cam::AcquisitionFrameRateEnable", &enabled,
+                      NULL);
   fail_if(enabled);
   gst_child_proxy_set(children, "cam::AcquisitionFrameRate", 25.0, NULL);
   gst_child_proxy_get(children, "cam::AcquisitionFrameRateEnable", &enabled,
                       "cam::AcquisitionFrameRate", &rate, NULL);
   fail_unless(enabled && rate == 25.0);
   gst_child_proxy_set(children, "cam::AcquisitionFrameRateEnable", FALSE, NULL);
-  gst_child_proxy_get(children, "cam::AcquisitionFrameRateEnable", &enabled, NULL);
+  gst_child_proxy_get(children, "cam::AcquisitionFrameRateEnable", &enabled,
+                      NULL);
   fail_if(enabled);
   gst_object_unref(src);
 }
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_live_framerate_range) {
-  GError* error = NULL;
-  GstElement* pipeline = gst_parse_launch(
+  GError *error = NULL;
+  GstElement *pipeline = gst_parse_launch(
       "pylonsrc name=src device-serial-number=" EMU_SERIAL
       " cam::AcquisitionFrameRate=25 stream::MaxNumBuffer=12 ! "
       "video/x-raw,format=GRAY8,width=640,height=480,framerate=[10/1,60/1] ! "
       "fakesink",
       &error);
-  GstQuery* query;
+  GstQuery *query;
   GstClockTime latency;
   gint64 buffers = 0;
-  GstPad* pad;
-  GstElement* src;
+  GstPad *pad;
+  GstElement *src;
   fail_unless(pipeline && !error);
   src = gst_bin_get_by_name(GST_BIN(pipeline), "src");
   pad = gst_element_get_static_pad(src, "src");
@@ -405,7 +409,7 @@ GST_START_TEST(test_pylonsrc_live_framerate_range) {
       gst_child_proxy_set(GST_CHILD_PROXY(src), "cam::AcquisitionFrameRate",
                           50.0, NULL);
     do {
-      GstCaps* caps = gst_pad_get_current_caps(pad);
+      GstCaps *caps = gst_pad_get_current_caps(pad);
       if (caps) {
         gst_structure_get_fraction(gst_caps_get_structure(caps, 0), "framerate",
                                    &num, &den);
@@ -434,8 +438,8 @@ GST_START_TEST(test_pylonsrc_live_framerate_conflict) {
   GstElement *capsfilter;
   GstElement *sink;
   GstCaps *caps;
-  GstBus* bus;
-  GstMessage* msg;
+  GstBus *bus;
+  GstMessage *msg;
 
   require_camemu_devices(1);
 

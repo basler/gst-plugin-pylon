@@ -3,8 +3,7 @@
 #include "config.h"
 
 #include <glib.h>
-#include <pylon/BaslerUniversalInstantCamera.h>
-#include <pylon/PylonIncludes.h>
+#include <gst/pylon/gstpylonincludes.h>
 
 #include <iostream>
 
