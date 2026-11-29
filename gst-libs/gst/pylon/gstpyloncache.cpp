@@ -32,6 +32,8 @@
 
 #include "gstpyloncache.h"
 
+#include "gstpylondebug.h"
+
 #include <errno.h>
 #include <glib/gfileutils.h>
 #include <glib/gstdio.h>

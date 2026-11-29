@@ -34,6 +34,7 @@
 #  include "config.h"
 #endif
 
+#include "gst/pylon/gstpylondebug.h"
 #include "gst/pylon/gstpyloninspectcache.h"
 #include "gst/pylon/gstpylonobject.h"
 #include "gst/pylon/gstpylontlenumerate.h"

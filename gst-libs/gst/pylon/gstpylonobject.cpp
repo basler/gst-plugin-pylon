@@ -396,7 +396,6 @@ void gst_pylon_object_set_pylon_selector(GenApi::INodeMap& nodemap,
       std::string error_msg = "Selector \"" + std::string(selector_name) +
                               "\"" + " is of invalid type " +
                               std::to_string(selector_type);
-      g_warning("%s", error_msg.c_str());
       throw Pylon::GenericException(error_msg.c_str(), __FILE__, __LINE__);
   }
 }
@@ -538,11 +537,11 @@ static void gst_pylon_object_set_property(GObject* object, guint property_id,
             pspec, priv, selector_data, g_value_get_enum, value);
         break;
 
-      default:
-        g_warning("Unsupported GType: %s", g_type_name(pspec->value_type));
+      default: {
         std::string msg =
             "Unsupported GType: " + std::string(g_type_name(pspec->value_type));
         throw Pylon::GenericException(msg.c_str(), __FILE__, __LINE__);
+      }
     }
   } catch (const Pylon::GenericException& e) {
     GstObject* parent = GST_OBJECT_PARENT(object);
@@ -655,11 +654,11 @@ static void gst_pylon_object_get_property(GObject* object, guint property_id,
         gst_pylon_object_feature_get_value<GSetEnum, Pylon::CEnumParameter>(
             pspec, priv, selector_data, g_value_set_enum, value);
         break;
-      default:
-        g_warning("Unsupported GType: %s", g_type_name(pspec->value_type));
+      default: {
         std::string msg =
             "Unsupported GType: " + std::string(g_type_name(pspec->value_type));
         throw Pylon::GenericException(msg.c_str(), __FILE__, __LINE__);
+      }
     }
   } catch (const Pylon::GenericException& e) {
     GST_ERROR("Unable to get pylon property \"%s\" on \"%s\": %s", pspec->name,
