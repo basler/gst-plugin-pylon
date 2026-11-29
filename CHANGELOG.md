@@ -47,9 +47,10 @@ All notable changes to this project will be documented in this file.
 - Capture reliability controls: `grab-timeout` property (#45), structured
   `pylonsrc-capture-error` / `pylonsrc-reconnect` element bus messages (#17),
   and opt-in `auto-reconnect` recovery (#7)
-- Dynamic runtime controls: runtime `AcquisitionFrameRate` updates refresh
-  buffer duration and post `GST_MESSAGE_LATENCY` (#85), `ReverseX`/`ReverseY`
-  live probing (#87), and PFS/UserSet-driven caps fixation (#47, #81)
+- Dynamic runtime controls: live `AcquisitionFrameRate` writes renegotiate
+  (ranges adopt the new rate; fixed caps that disagree fail with a warning)
+  (#85), `ReverseX`/`ReverseY` live probing (#87), and caps fixation that
+  prefers an explicitly activated camera rate (#47, #81)
 - Dual cache model (`GstPylonCache` for limits/flags and `GstPylonInspectCache`
   for `gst-inspect` blurbs) and read-only `gst-inspect` by default
   (`GST_PYLON_PROBE_LIMITS=1` opt-in for full dynamic probing)
@@ -90,8 +91,12 @@ All notable changes to this project will be documented in this file.
 - Direct camera open by serial number or user-defined name without full device
   enumeration
 - Relaxed PFS nodemap float verification on load
-- Preserved `AcquisitionFrameRate` set via child property or PFS for hardware
-  triggering
+- Free-running capture applies caps FPS when a PFS does not leave the
+  acquisition limiter enabled (fixes partial/Viewer PFS claiming ownership)
+- Split camera and stream-grabber caches and report cache-write failures under
+  `GST_DEBUG=pylonsrc:2`
+- PTS uses frame arrival time, before copying into GPU memory. By default
+  `gst-inspect-1.0` skips dynamic limit probing
 - `GstPylonMeta.block_id` now stores transport `GetBlockID()` (falling back to
   `image_number` when the transport reports `UINT64_MAX`, matching `GstBuffer`
   offset)
@@ -108,6 +113,13 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - Bumped project version to `2.0.0` and set explicit `cpp_std=c++17` in
   `meson.build`
+- Free-run: an explicitly activated acquisition limiter (`cam::` or PFS with
+  Enable on) must agree with fixed framerate caps or negotiation fails with a
+  first-class warning; dormant Viewer PFS rates (Enable off) do not own the rate
+- Triggered capture: framerate caps are nominal and do not program the limiter
+  (use `cam::AcquisitionFrameRate` only for an explicit safety limit)
+- `cam::AcquisitionFrameRate` / `Abs` / `Enable` are exposed as child properties
+  (removed from the 1.x skip list; PR #147)
 - Buffer PTS is the arrival time captured in the pylon grab callback instead of
   the time the streaming thread dequeues the frame
 - With `auto-reconnect=true` a camera disconnect is posted as a warning, not an

@@ -153,9 +153,10 @@ test('generic_gendc', gendc_test, timeout: 30, env: gendc_env)
 nodemap_test = executable(
   'generic_nodemap',
   'generic/nodemap.cpp',
+  '../../ext/pylon/gstpylonframerate.cpp',
   include_directories: [
     configinc,
-    include_directories('../../gst-libs'),
+    include_directories('../../gst-libs', '../../ext/pylon'),
   ],
   build_rpath: pylon_rpath,
   dependencies: [gst_dep, gstpylon_dep],

@@ -30,6 +30,11 @@
  * OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#ifdef HAVE_CONFIG_H
+#  include "config.h"
+#endif
+
+#include "gstpylondebug.h"
 #include "gstpyloninspectcache.h"
 
 #include <errno.h>

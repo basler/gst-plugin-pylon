@@ -45,8 +45,10 @@
 #include "gst/pylon/gstpylonincludes.h"
 #include "gst/pylon/gstpylonmetaprivate.h"
 #include "gst/pylon/gstpylonobject.h"
+#include "gst/pylon/gstpylonratewrite.h"
 #include "gst/pylon/gstpylontlenumerate.h"
 #include "gstpylondisconnecthandler.h"
+#include "gstpylonframerate.h"
 #include "gstpylonimagehandler.h"
 #include "gstpyloninspect.h"
 #include "gstpylonschema.h"
@@ -57,6 +59,7 @@
 #include <exception>
 #include <map>
 #include <set>
+#include <sstream>
 #include <vector>
 
 /* retry open camera limits in case of collision with other process */
@@ -64,6 +67,50 @@ constexpr int FAILED_OPEN_RETRY_COUNT = 30;
 constexpr int FAILED_OPEN_RETRY_WAIT_TIME_MS = 350;
 
 namespace {
+
+// Load and inspect the same snapshot. GenApi persistence records begin with
+// the feature name, followed by a tab and optional selector information.
+GstPylonRateSettings load_pfs(const char* path, GenApi::INodeMap& map,
+                              GstPylonRateSettings settings) {
+  gchar* contents = nullptr;
+  GError* error = nullptr;
+  if (!g_file_get_contents(path, &contents, nullptr, &error)) {
+    std::string message(error->message);
+    g_error_free(error);
+    throw Pylon::GenericException(message.c_str(), __FILE__, __LINE__);
+  }
+  std::unique_ptr<gchar, decltype(&g_free)> snapshot(contents, g_free);
+  bool contains_rate = false;
+  bool contains_enable = false;
+  std::istringstream records(contents);
+  std::string line;
+  while (std::getline(records, line)) {
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos) continue;
+    line.resize(tab);
+    g_strstrip(line.data());
+    if (gst_pylon_is_rate_feature(line.c_str())) contains_rate = true;
+    if (!strcmp(line.c_str(), "AcquisitionFrameRateEnable"))
+      contains_enable = true;
+  }
+  auto load = [&] {
+    Pylon::CFeaturePersistence::LoadFromString(contents, &map, false);
+  };
+  if (contains_rate && !contains_enable) {
+    gst_pylon_write_explicit_rate(map, load);
+  } else {
+    load();
+  }
+  // Only an activated limiter owns free-run negotiation. A Viewer export
+  // with AcquisitionFrameRateEnable=0 still loads the dormant rate value,
+  // but leaves ownership unset so caps can program free-run.
+  Pylon::CBooleanParameter enable(map, "AcquisitionFrameRateEnable");
+  const bool activated = enable.GetValueOrDefault(contains_rate);
+  if (activated && contains_rate) settings.rate = GstPylonRateSource::Pfs;
+  if (activated && (contains_enable || contains_rate))
+    settings.enable = GstPylonRateSource::Pfs;
+  return settings;
+}
 
 int gst_pylon_get_open_retry_count() {
   const gchar* env = g_getenv("PYLONSRC_OPEN_RETRIES");
@@ -396,14 +443,11 @@ void GstPylonSession::Open(const gchar* device_user_name,
   applied_pfs_location = "";
   has_applied_config = TRUE;
 
-  bool pfs_loaded = false;
+  GstPylonRateSettings rate_settings{};
   if (pfs_location) {
-    static const bool check_nodemap_sanity = false;
     try {
-      Pylon::CFeaturePersistence::Load(pfs_location, &camera->GetNodeMap(),
-                                       check_nodemap_sanity);
+      rate_settings = load_pfs(pfs_location, camera->GetNodeMap(), {});
       applied_pfs_location = pfs_location;
-      pfs_loaded = true;
       GST_INFO_OBJECT(gstpylonsrc, "Loaded initial PFS file %s", pfs_location);
     } catch (const Pylon::GenericException& e) {
       std::string msg = "PFS file error: ";
@@ -418,9 +462,7 @@ void GstPylonSession::Open(const gchar* device_user_name,
       gst_pylon_make_camera_schema(*camera, camera_feature_cache);
   gcamera = gst_pylon_object_new_for_schema(camera, camera_schema,
                                             enable_correction, camera_mutex);
-  if (pfs_loaded) {
-    gst_pylon_object_mark_framerate_configured(gcamera);
-  }
+  gst_pylon_object_set_rate_settings(gcamera, rate_settings);
   gst_object_set_parent(GST_OBJECT(gcamera), GST_OBJECT(gstpylonsrc));
   g_object_ref(gcamera);
   GST_INFO_OBJECT(gstpylonsrc, "Created camera child object");
@@ -572,9 +614,11 @@ gboolean GstPylonSession::TryReconnect(GError** err) {
             gst_pylon_apply_set(*camera, set_to_apply);
           }
         }
+        gst_pylon_object_set_rate_settings(gcamera, {});
         if (!applied_pfs_location.empty()) {
-          Pylon::CFeaturePersistence::Load(applied_pfs_location.c_str(),
-                                           &camera->GetNodeMap(), false);
+          gst_pylon_object_set_rate_settings(
+              gcamera,
+              load_pfs(applied_pfs_location.c_str(), camera->GetNodeMap(), {}));
         }
 
         /* Rebind child GObject nodemap pointers under camera_mutex */
@@ -747,6 +791,7 @@ gboolean GstPylonSession::ApplyUserConfig(const gchar* user_set, GError** err) {
     }
 
     gst_pylon_apply_set(*camera, set);
+    gst_pylon_object_set_rate_settings(gcamera, {});
     applied_user_set = user_set ? user_set : "";
     applied_pfs_location = "";
     has_applied_config = TRUE;
@@ -766,12 +811,10 @@ gboolean GstPylonSession::LoadPfsConfig(const gchar* pfs_location,
   std::lock_guard<std::recursive_mutex> lock(*camera_mutex);
   InvalidateCapsCache();
 
-  static const bool check_nodemap_sanity = false;
-
   try {
-    Pylon::CFeaturePersistence::Load(pfs_location, &camera->GetNodeMap(),
-                                     check_nodemap_sanity);
-    gst_pylon_object_mark_framerate_configured(gcamera);
+    gst_pylon_object_set_rate_settings(
+        gcamera, load_pfs(pfs_location, camera->GetNodeMap(),
+                          gst_pylon_object_get_rate_settings(gcamera)));
     applied_pfs_location = pfs_location;
     has_applied_config = TRUE;
   } catch (const Pylon::GenericException& e) {
@@ -815,6 +858,7 @@ gboolean GstPylonSession::GetPreferredCapsValues(
     return FALSE;
   }
 
+  std::lock_guard<std::recursive_mutex> lock(*camera_mutex);
   try {
     GenApi::INodeMap& nodemap = camera->GetNodeMap();
     /* Prefer PFS/UserSet configured PixelFormat when explicitly configured */
@@ -837,23 +881,25 @@ gboolean GstPylonSession::GetPreferredCapsValues(
       }
     }
 
-    if (preferred_fps && gcamera &&
-        gst_pylon_object_is_framerate_configured(gcamera)) {
-      Pylon::CFloatParameter fps;
-      if (camera->GetSfncVersion() >= Pylon::Sfnc_2_0_0) {
-        fps.Attach(nodemap, "AcquisitionFrameRate");
-      } else {
-        fps.Attach(nodemap, "AcquisitionFrameRateAbs");
-      }
-      if (fps.IsReadable()) {
-        *preferred_fps = fps.GetValue();
-      }
+    if (preferred_fps && gcamera) {
+      *preferred_fps = gst_pylon_preferred_framerate(
+          nodemap, camera->GetSfncVersion() >= Pylon::Sfnc_2_0_0,
+          gst_pylon_object_get_rate_settings(gcamera));
     }
+  } catch (const GenICam::GenericException&) {
+    /* fall through */
+  }
+  return TRUE;
+}
+
+gboolean GstPylonSession::HasActiveTrigger() {
+  if (!camera || !camera->IsOpen()) return FALSE;
+  std::lock_guard<std::recursive_mutex> lock(*camera_mutex);
+  try {
+    return gst_pylon_has_active_trigger(camera->GetNodeMap());
   } catch (const GenICam::GenericException&) {
     return FALSE;
   }
-
-  return TRUE;
 }
 
 gboolean GstPylonSession::ExecuteCommand(const gchar* command_name,
@@ -941,6 +987,13 @@ gboolean GstPylonSession::EnsureConfigured(const gchar* user_set,
   }
 
   SetEnableCorrection(enable_correction);
+  // Reloading a different PFS must start from the user set. Otherwise
+  // features and rate ownership from the previous file leak into the next.
+  if (has_applied_config && applied_user_set == (user_set ? user_set : "") &&
+      applied_pfs_location.empty()) {
+    if (pfs_location) return LoadPfsConfig(pfs_location, err);
+    return TRUE;
+  }
   return ApplySessionConfig(user_set, pfs_location, err);
 }
 

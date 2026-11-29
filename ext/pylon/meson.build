@@ -21,6 +21,7 @@ endif
 pylon_sources = [
   'gstchildinspector.cpp',
   'gstpyloncaps.cpp',
+  'gstpylonframerate.cpp',
   'gstpyloncapture.cpp',
   'gstpylondeviceprovider.cpp',
   'gstpylondisconnecthandler.cpp',

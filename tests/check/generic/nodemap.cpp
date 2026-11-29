@@ -8,9 +8,12 @@
 #  include "config.h"
 #endif
 
+#include "gstpylonframerate.h"
+
 #include <GenApi/GenApi.h>
 #include <gst/pylon/gstpylonintrospection.h>
 #include <gst/pylon/gstpylonobject.h>
+#include <gst/pylon/gstpylonratewrite.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +39,18 @@ static const char* kSyntheticXml = R"XML(<?xml version="1.0" encoding="utf-8"?>
   VersionGuid="00000000-0000-0000-0000-000000000001"
   xmlns="http://www.genicam.org/GenApi/Version_1_1">
 
+  <Float Name="AcquisitionFrameRateAbs"><Value>25</Value><Min>1</Min><Max>100</Max></Float>
+  <Boolean Name="AcquisitionFrameRateEnable"><pValue>RateEnabled</pValue></Boolean>
+  <Integer Name="RateEnabled"><Value>1</Value></Integer>
+  <Float Name="ResultingFrameRateAbs"><Value>60</Value></Float>
+  <Command Name="UserSetLoad"><pValue>CommandRegister</pValue><CommandValue>1</CommandValue></Command>
+  <Integer Name="CommandRegister"><Value>0</Value></Integer>
+  <Enumeration Name="TriggerMode">
+    <EnumEntry Name="Off"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="On"><Value>1</Value></EnumEntry>
+    <pValue>TriggerEnabled</pValue>
+  </Enumeration>
+  <Integer Name="TriggerEnabled"><Value>0</Value></Integer>
   <Category Name="Root">
     <pFeature>TestSelector</pFeature>
     <pFeature>TestValue</pFeature>
@@ -173,10 +188,95 @@ static void TestWideIntegerSelectorRegistration() {
   CHECK(g_type_is_a(t, GST_TYPE_OBJECT), "schema GType derives from GstObject");
 }
 
+static void TestLegacyFramerate() {
+  GenApi::CNodeMapRef nodes;
+  nodes._LoadXMLFromString(kSyntheticXml);
+  auto& map = *nodes._Ptr;
+  GstPylonRateSettings settings{GstPylonRateSource::Pfs,
+                                GstPylonRateSource::Pfs};
+  CHECK(gst_pylon_preferred_framerate(map, false, settings) == 25,
+        "activated PFS rate is preferred");
+  CHECK(gst_pylon_configure_framerate(map, false, settings, 25, 1, nullptr),
+        "matching activated PFS rate accepted");
+  GError* error = nullptr;
+  CHECK(!gst_pylon_configure_framerate(map, false, settings, 20, 1, &error),
+        "activated PFS rate conflicts with fixed caps");
+  CHECK(g_error_matches(error, GST_CORE_ERROR, GST_CORE_ERROR_NEGOTIATION) &&
+            strstr(error->message, "20/1") && strstr(error->message, "PFS"),
+        "conflict names both rates and the PFS origin");
+  g_clear_error(&error);
+  // Dormant Viewer-style limiter (Enable off) leaves ownership unset.
+  CHECK(gst_pylon_configure_framerate(map, false, {}, 20, 1, nullptr),
+        "caps can set legacy rate without ownership");
+  CHECK(Pylon::CFloatParameter(map, "AcquisitionFrameRateAbs").GetValue() == 20,
+        "caps programmed the legacy rate");
+  settings = {};
+  settings.enable = GstPylonRateSource::Child;
+  Pylon::CBooleanParameter enable(map, "AcquisitionFrameRateEnable");
+  enable.SetValue(false);
+  try {
+    gst_pylon_write_explicit_rate(map, [&] {
+      CHECK(enable.GetValue(), "limiter is enabled before the numeric write");
+      Pylon::CFloatParameter(map, "AcquisitionFrameRateAbs").SetValue(200);
+    });
+    CHECK(false, "out-of-range rate must fail");
+  } catch (const GenICam::GenericException&) {
+    CHECK(!enable.GetValue(), "failed write restores previous limiter state");
+  }
+  CHECK(gst_pylon_preferred_framerate(map, false, settings) == 60,
+        "disabled rate control prefers the resulting frame rate");
+  CHECK(gst_pylon_configure_framerate(map, false, settings, 60, 1, nullptr),
+        "resulting rate accepted");
+  CHECK(!enable.GetValue(), "caps preserve an explicit disable");
+  CHECK(!gst_pylon_configure_framerate(map, false, settings, 20, 1, &error),
+        "inactive acquisition register cannot satisfy fixed caps");
+  CHECK(g_error_matches(error, GST_CORE_ERROR, GST_CORE_ERROR_NEGOTIATION) &&
+            strstr(error->message, "60 fps"),
+        "negotiation error reports the effective rate");
+  g_clear_error(&error);
+  Pylon::CEnumParameter trigger(map, "TriggerMode");
+  trigger.SetValue("On");
+  CHECK(gst_pylon_configure_framerate(map, false, {}, 60, 1, nullptr),
+        "external trigger accepts nominal 60 fps");
+  CHECK(!enable.GetValue() &&
+            Pylon::CFloatParameter(map, "AcquisitionFrameRateAbs").GetValue() ==
+                20,
+        "nominal caps leave the limiter off and its register untouched");
+  enable.SetValue(true);
+  CHECK(gst_pylon_configure_framerate(map, false, {}, 60, 1, nullptr) &&
+            enable.GetValue() &&
+            Pylon::CFloatParameter(map, "AcquisitionFrameRateAbs").GetValue() ==
+                20,
+        "caps preserve a limiter already enabled on the camera");
+  enable.SetValue(false);
+  CHECK(gst_pylon_configure_framerate(map, false, settings, 30, 1, nullptr),
+        "triggered stream accepts nominal rate");
+  CHECK(!enable.GetValue() &&
+            Pylon::CFloatParameter(map, "AcquisitionFrameRateAbs").GetValue() ==
+                20,
+        "triggered capture preserves rate settings with nominal 30 fps caps");
+
+  GstPylonCache cache("SyntheticUserSet");
+  GstPylonObjectSchema schema{"SyntheticUserSet", "SyntheticUserSet", &cache,
+                              &map};
+  GObject* child = gst_pylon_object_new_for_schema(nullptr, schema, false);
+  settings = {GstPylonRateSource::Pfs, GstPylonRateSource::Pfs};
+  gst_pylon_object_set_rate_settings(child, settings);
+  CHECK(gst_pylon_object_execute_command(child, "UserSetLoad", &error),
+        "user-set command completes");
+  g_clear_error(&error);
+  auto reset = gst_pylon_object_get_rate_settings(child);
+  CHECK(reset.rate == GstPylonRateSource::Default &&
+            reset.enable == GstPylonRateSource::Default,
+        "user-set load releases ownership of rate and enable");
+  g_object_unref(child);
+}
+
 int main(int argc, char** argv) {
   gst_init(&argc, &argv);
 
   try {
+    TestLegacyFramerate();
     TestLoadAndValidSelector();
     TestUnknownSelectorThrowsCleanly();
     TestSecondChildWritableScan();

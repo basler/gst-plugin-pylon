@@ -91,6 +91,7 @@ class GstPylonSession {
   gboolean GetStartupGeometry(gint* start_width, gint* start_height);
   gboolean GetPreferredCapsValues(std::string* preferred_gst_format,
                                   gdouble* preferred_fps);
+  gboolean HasActiveTrigger();
   gboolean ExecuteCommand(const gchar* command_name, GError** err);
 
   void SetEnableCorrection(gboolean enable_correction);

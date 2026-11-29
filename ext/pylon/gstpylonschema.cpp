@@ -48,7 +48,7 @@ std::string gst_pylon_stream_display_name(
 
 std::string gst_pylon_camera_schema_cache_key(
     Pylon::CBaslerUniversalInstantCamera& camera) {
-  return std::string(camera.GetDeviceInfo().GetFullName() + "_" +
+  return std::string(camera.GetDeviceInfo().GetFullName() + "_camera_" +
                      camera.DeviceModelName.GetValue() + "_" +
                      camera.DeviceFirmwareVersion.GetValue() + "_" +
                      Pylon::GetPylonVersionString() + "_" + VERSION);
@@ -56,7 +56,7 @@ std::string gst_pylon_camera_schema_cache_key(
 
 std::string gst_pylon_stream_schema_cache_key(
     Pylon::CBaslerUniversalInstantCamera& camera) {
-  return std::string(camera.GetDeviceInfo().GetFullName() + "_" +
+  return std::string(camera.GetDeviceInfo().GetFullName() + "_stream_" +
                      camera.GetDeviceInfo().GetModelName() + "_" +
                      camera.DeviceFirmwareVersion.GetValue() + "_" +
                      Pylon::GetPylonVersionString() + "_" + VERSION);

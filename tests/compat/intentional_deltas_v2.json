@@ -6,6 +6,11 @@
     "grab-timeout": "Added configurable per-frame grab timeout in milliseconds (default 0 = infinite, preserving v1.1.0 behavior, #45).",
     "auto-reconnect": "Added opt-in automatic camera reconnection on disconnect (default false, preserving v1.1.0 behavior, #7)."
   },
+  "additive_camera_properties": {
+    "AcquisitionFrameRate": "Explicit acquisition rate participates in free-run caps negotiation when the limiter is activated, and can independently limit triggered capture.",
+    "AcquisitionFrameRateAbs": "Legacy SFNC equivalent of AcquisitionFrameRate, where implemented.",
+    "AcquisitionFrameRateEnable": "An explicit numeric rate enables the limiter. A later switch write can disable it. A PFS owns free-run negotiation only when it leaves the limiter enabled."
+  },
   "additive_element_signals": {
     "execute-command": "Added GenICam ICommand action signal supporting selector syntax (#58)."
   },
@@ -36,6 +41,14 @@
     "str"
   ],
   "intentional_behavioral_bugfixes": {
+    "triggered_caps_are_nominal": {
+      "enabled": true,
+      "rationale": "Triggered acquisition accepts nominal and variable-rate caps (including 0/1) without programming the camera rate limiter from caps."
+    },
+    "activated_rate_conflicts_fail_negotiation": {
+      "enabled": true,
+      "rationale": "Free-running fixed caps that disagree with an explicitly activated AcquisitionFrameRate (cam:: or PFS with Enable on) fail negotiation with a first-class warning. A Viewer PFS with Enable off does not own the rate; caps still program free-run."
+    },
     "meta_block_id_uses_transport_block_id": {
       "enabled": true,
       "rationale": "v1.1.0 erroneously assigned grab_result_ptr->GetImageNumber() to GstPylonMeta.block_id; v2.0.0 assigns grab_result_ptr->GetBlockID() and falls back to image_number when transport reports UINT64_MAX (e.g. CamEmu)."

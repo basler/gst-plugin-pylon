@@ -71,6 +71,7 @@ struct _GstPylonSrc {
   GstPushSrc base_pylonsrc;
   GMutex session_lock;
   std::unique_ptr<GstPylonSession> session;
+  gint rate_changed;
   GstClockTime duration;
   GstVideoInfo video_info;
   /* Downstream advertised GstVideoMeta support in the allocation query. If it
@@ -104,6 +105,7 @@ static void gst_pylon_src_finalize(GObject* object);
 
 static GstCaps* gst_pylon_src_get_caps(GstBaseSrc* src, GstCaps* filter);
 static gboolean gst_pylon_src_is_bayer(GstStructure* st);
+static gboolean gst_pylon_src_negotiate(GstBaseSrc* src);
 static GstCaps* gst_pylon_src_fixate(GstBaseSrc* src, GstCaps* caps);
 static gboolean gst_pylon_src_set_caps(GstBaseSrc* src, GstCaps* caps);
 static gboolean gst_pylon_src_decide_allocation(GstBaseSrc* src,
@@ -498,6 +500,7 @@ static void gst_pylon_src_class_init(GstPylonSrcClass* klass) {
   g_free(stream_params);
 
   base_src_class->get_caps = GST_DEBUG_FUNCPTR(gst_pylon_src_get_caps);
+  base_src_class->negotiate = GST_DEBUG_FUNCPTR(gst_pylon_src_negotiate);
   base_src_class->fixate = GST_DEBUG_FUNCPTR(gst_pylon_src_fixate);
   base_src_class->set_caps = GST_DEBUG_FUNCPTR(gst_pylon_src_set_caps);
   base_src_class->decide_allocation =
@@ -852,6 +855,21 @@ static GstCaps* gst_pylon_src_fixate(GstBaseSrc* src, GstCaps* caps) {
     return caps;
   }
 
+  if (configured_fps > 0) {
+    GstCaps* preferred = gst_caps_copy(caps);
+    gst_caps_set_simple(preferred, "framerate", GST_TYPE_FRACTION,
+                        preferred_framerate_num, preferred_framerate_den, NULL);
+    GstCaps* matching =
+        gst_caps_intersect_full(caps, preferred, GST_CAPS_INTERSECT_FIRST);
+    gst_caps_unref(preferred);
+    if (!gst_caps_is_empty(matching)) {
+      gst_caps_unref(caps);
+      caps = matching;
+    } else {
+      gst_caps_unref(matching);
+    }
+  }
+
   /* Select the structure containing preferred_gst_format when PFS/UserSet
    * configured a specific PixelFormat (e.g. Bayer in structure 1 vs raw in 0).
    */
@@ -924,7 +942,31 @@ static GstCaps* gst_pylon_src_fixate(GstBaseSrc* src, GstCaps* caps) {
   return outcaps;
 }
 
-/* notify the subclass of new caps */
+// GstBaseSrc can reuse unchanged fixed caps during renegotiation. Reapply
+// them when a child write changed the hardware since the last set_caps.
+static gboolean gst_pylon_src_negotiate(GstBaseSrc* src) {
+  GstPylonSrc* self = GST_PYLON_SRC(src);
+  if (!GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->negotiate(src))
+    return FALSE;
+  if (!g_atomic_int_get(&self->rate_changed)) return TRUE;
+
+  // Under an active frame trigger, caps are nominal. A limiter write must
+  // not stop/restart grabbing and drop a pulse.
+  g_mutex_lock(&self->session_lock);
+  const gboolean triggered = self->session && self->session->HasActiveTrigger();
+  g_mutex_unlock(&self->session_lock);
+  if (triggered) {
+    g_atomic_int_set(&self->rate_changed, FALSE);
+    return TRUE;
+  }
+
+  GstCaps* caps = gst_pad_get_current_caps(GST_BASE_SRC_PAD(src));
+  if (!caps) return FALSE;
+  gboolean ok = gst_pylon_src_set_caps(src, caps);
+  gst_caps_unref(caps);
+  return ok;
+}
+
 static gboolean gst_pylon_src_set_caps(GstBaseSrc* src, GstCaps* caps) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
   GstStructure* st = NULL;
@@ -935,6 +977,7 @@ static gboolean gst_pylon_src_set_caps(GstBaseSrc* src, GstCaps* caps) {
   gchar* error_msg = NULL;
   GError* error = NULL;
   gboolean ret = FALSE;
+  gboolean rate_conflict = FALSE;
   const gchar* action = NULL;
   guint max_pending_frames = PROP_MAX_PENDING_FRAMES_DEFAULT;
 
@@ -960,17 +1003,10 @@ static gboolean gst_pylon_src_set_caps(GstBaseSrc* src, GstCaps* caps) {
 
     gst_structure_get_fraction(st, "framerate", &numerator, &denominator);
 
+    g_atomic_int_set(&self->rate_changed, FALSE);
     GST_OBJECT_LOCK(self);
-    if (numerator != 0) {
-      self->duration =
-          gst_util_uint64_scale(GST_SECOND, denominator, numerator);
-    } else {
-      self->duration = GST_CLOCK_TIME_NONE;
-    }
     max_pending_frames = self->max_pending_frames;
     GST_OBJECT_UNLOCK(self);
-    gst_element_post_message(GST_ELEMENT_CAST(self),
-                             gst_message_new_latency(GST_OBJECT_CAST(self)));
 
     ret = self->session->Stop(&error);
     if (FALSE == ret && error) {
@@ -991,6 +1027,17 @@ static gboolean gst_pylon_src_set_caps(GstBaseSrc* src, GstCaps* caps) {
       action = "start";
       goto log_error;
     }
+
+    GST_OBJECT_LOCK(self);
+    if (numerator != 0) {
+      self->duration =
+          gst_util_uint64_scale(GST_SECOND, denominator, numerator);
+    } else {
+      self->duration = GST_CLOCK_TIME_NONE;
+    }
+    GST_OBJECT_UNLOCK(self);
+    gst_element_post_message(GST_ELEMENT_CAST(self),
+                             gst_message_new_latency(GST_OBJECT_CAST(self)));
 
     if (gst_pylon_src_is_bayer(st)) {
       gint height = 0;
@@ -1023,21 +1070,32 @@ static gboolean gst_pylon_src_set_caps(GstBaseSrc* src, GstCaps* caps) {
   goto out;
 
 log_error:
+  rate_conflict =
+      g_error_matches(error, GST_CORE_ERROR, GST_CORE_ERROR_NEGOTIATION);
   error_msg = g_strdup(error->message);
   g_error_free(error);
 
-error_after_start: {
-  GError* stop_error = NULL;
-  if (self->session) {
-    self->session->Stop(&stop_error);
-    g_clear_error(&stop_error);
+error_after_start:
+  {
+    GError* stop_error = NULL;
+    if (self->session) {
+      self->session->Stop(&stop_error);
+      g_clear_error(&stop_error);
+    }
   }
-}
 
 error:
   g_mutex_unlock(&self->session_lock);
-  GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to %s camera.", action),
-                    ("%s", error_msg));
+  if (rate_conflict) {
+    GST_ELEMENT_WARNING(self, CORE, NEGOTIATION, ("%s", error_msg),
+                        ("Free-running capture requires framerate caps to "
+                         "agree with an explicitly activated camera rate "
+                         "limiter. Triggered capture treats caps as nominal."));
+    GST_ELEMENT_ERROR(self, CORE, NEGOTIATION, ("%s", error_msg), (NULL));
+  } else {
+    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to %s camera.", action),
+                      ("%s", error_msg));
+  }
   g_free(error_msg);
   return ret;
 
@@ -1578,9 +1636,16 @@ static GstFlowReturn gst_pylon_src_create(GstPushSrc* src, GstBuffer** buf) {
     capture_error = self->capture_error;
     GST_OBJECT_UNLOCK(self);
 
-    pylon_ret = self->session->Capture(
-        buf, static_cast<GstPylonCaptureErrorEnum>(capture_error),
-        &arrival_clock_time, &error);
+    for (;;) {
+      pylon_ret = self->session->Capture(
+          buf, static_cast<GstPylonCaptureErrorEnum>(capture_error),
+          &arrival_clock_time, &error);
+      if (!pylon_ret || !g_atomic_int_get(&self->rate_changed)) break;
+      // A child write raced the blocking grab. Negotiate before delivery.
+      gst_clear_buffer(buf);
+      if (!gst_base_src_negotiate(GST_BASE_SRC(self)))
+        return GST_FLOW_NOT_NEGOTIATED;
+    }
 
     if (pylon_ret == FALSE) {
       if (error) {
@@ -1616,22 +1681,9 @@ static void gst_pylon_src_on_framerate_changed(gpointer user_data,
     return;
   }
 
-  gint num = 0;
-  gint den = 1;
-  if (fps > 0.0) {
-    gst_util_double_to_fraction(fps, &num, &den);
-  }
-
-  GST_OBJECT_LOCK(self);
-  if (num > 0) {
-    self->duration = gst_util_uint64_scale(GST_SECOND, den, num);
-  } else {
-    self->duration = GST_CLOCK_TIME_NONE;
-  }
-  GST_OBJECT_UNLOCK(self);
-
-  gst_element_post_message(GST_ELEMENT_CAST(self),
-                           gst_message_new_latency(GST_OBJECT_CAST(self)));
+  (void)fps;
+  g_atomic_int_set(&self->rate_changed, TRUE);
+  gst_pad_mark_reconfigure(GST_BASE_SRC_PAD(self));
 }
 
 static gboolean gst_pylon_src_execute_command_action(

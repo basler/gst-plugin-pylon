@@ -46,6 +46,7 @@
 #include "gst/pylon/gstpylonmetaprivate.h"
 #include "gst/pylon/gstpylonobject.h"
 #include "gstpylondisconnecthandler.h"
+#include "gstpylonframerate.h"
 #include "gstpylonimagehandler.h"
 #include "gstpyloninspect.h"
 #include "gstpylonschema.h"
@@ -164,6 +165,13 @@ void GstPylonSession::QueryFramerate(GValue* outvalue) {
 
   GenApi::INodeMap& nodemap = camera->GetNodeMap();
 
+  if (gst_pylon_has_active_trigger(nodemap)) {
+    // The limiter's range does not describe the external trigger clock.
+    g_value_init(outvalue, GST_TYPE_FRACTION_RANGE);
+    gst_value_set_fraction_range_full(outvalue, 0, 1, G_MAXINT, 1);
+    return;
+  }
+
   if (camera->GetSfncVersion() >= Pylon::Sfnc_2_0_0) {
     framerate.Attach(nodemap, "AcquisitionFrameRate");
   } else {
@@ -263,10 +271,9 @@ gboolean GstPylonSession::QueryCaps(
   ScopedOffsetReset offset_guard(*camera);
 
   using QueryFn = void (GstPylonSession::*)(GValue*);
-  const std::array<std::pair<QueryFn, const char*>, 3> queries = {{
+  const std::array<std::pair<QueryFn, const char*>, 2> queries = {{
       {&GstPylonSession::QueryWidth, "width"},
       {&GstPylonSession::QueryHeight, "height"},
-      {&GstPylonSession::QueryFramerate, "framerate"},
   }};
 
   for (const auto& query : queries) {
@@ -332,6 +339,19 @@ GstCaps* GstPylonSession::QueryConfiguration(GError** err) {
     }
   }
 
+  if (!gst_caps_is_empty(caps)) {
+    GValue rate = G_VALUE_INIT;
+    try {
+      QueryFramerate(&rate);
+      gst_caps_set_value(caps, "framerate", &rate);
+      g_value_unset(&rate);
+    } catch (const Pylon::GenericException& e) {
+      gst_caps_unref(caps);
+      g_set_error(err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED, "%s",
+                  e.GetDescription());
+      return NULL;
+    }
+  }
   InvalidateCapsCache();
   cached_caps = gst_caps_copy(caps);
 
@@ -486,33 +506,11 @@ gboolean GstPylonSession::SetConfiguration(const GstCaps* conf, GError** err) {
       }
     }
 
-    Pylon::CBooleanParameter framerate_enable(nodemap,
-                                              "AcquisitionFrameRateEnable");
-
-    /* Honor framerate only when an explicit config source set it. Camera
-     * defaults may have AcquisitionFrameRateEnable already true. */
-    const bool apply_caps_framerate =
-        !gst_pylon_object_is_framerate_configured(gcamera);
-    if (apply_caps_framerate) {
-      /* Basler dart gen1 models have no framerate_enable feature */
-      framerate_enable.TrySetValue(true);
-      GST_INFO("Applying acquisition framerate from caps");
-    } else {
-      GST_INFO("Honoring acquisition framerate from PFS or child property");
-    }
-
-    if (apply_caps_framerate) {
-      gdouble div = 1.0 * gst_numerator / gst_denominator;
-      if (camera->GetSfncVersion() >= Pylon::Sfnc_2_0_0) {
-        Pylon::CFloatParameter framerate(nodemap, "AcquisitionFrameRate");
-        framerate.TrySetValue(div, Pylon::FloatValueCorrection_None);
-        GST_INFO("Set Feature AcquisitionFrameRate: %f", div);
-      } else {
-        Pylon::CFloatParameter framerate(nodemap, "AcquisitionFrameRateAbs");
-        framerate.TrySetValue(div, Pylon::FloatValueCorrection_None);
-        GST_INFO("Set Feature AcquisitionFrameRateAbs: %f", div);
-      }
-    }
+    if (!gst_pylon_configure_framerate(
+            nodemap, camera->GetSfncVersion() >= Pylon::Sfnc_2_0_0,
+            gst_pylon_object_get_rate_settings(gcamera), gst_numerator,
+            gst_denominator, err))
+      return FALSE;
 
     if (gstream_grabber &&
         g_object_class_find_property(G_OBJECT_GET_CLASS(gstream_grabber),

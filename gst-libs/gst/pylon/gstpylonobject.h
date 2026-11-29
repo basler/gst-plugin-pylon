@@ -84,9 +84,18 @@ EXT_PYLONSRC_API void gst_pylon_object_get_dimension_cache(GObject* obj,
 EXT_PYLONSRC_API void gst_pylon_object_take_offset_cache(GObject* obj,
                                                          gint* offsetx,
                                                          gint* offsety);
-EXT_PYLONSRC_API gboolean
-gst_pylon_object_is_framerate_configured(GObject* obj);
-EXT_PYLONSRC_API void gst_pylon_object_mark_framerate_configured(GObject* obj);
+enum class GstPylonRateSource { Default, Child, Pfs };
+
+struct GstPylonRateSettings {
+  GstPylonRateSource rate;
+  GstPylonRateSource enable;
+};
+
+EXT_PYLONSRC_API GstPylonRateSettings
+gst_pylon_object_get_rate_settings(GObject* obj);
+EXT_PYLONSRC_API void gst_pylon_object_set_rate_settings(
+    GObject* obj, GstPylonRateSettings settings);
+
 EXT_PYLONSRC_API void gst_pylon_object_set_framerate_callback(
     GObject* obj, GstPylonFramerateChangedCb cb, gpointer user_data);
 EXT_PYLONSRC_API gboolean gst_pylon_object_execute_command(

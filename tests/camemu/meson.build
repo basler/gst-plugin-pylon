@@ -21,3 +21,11 @@ else
     suite: ['shell'],
   )
 endif
+
+if host_machine.system() == 'linux'
+  legacy_keys = executable('legacy_cache_keys', 'legacy_cache_keys.cpp',
+       include_directories: [configinc], dependencies: [pylon_dep] + glib_deps,
+       build_rpath: pylon_rpath)
+  test('camemu_cache_contract', python3, args: [files('cache_contract.py'), legacy_keys],
+       env: pylon_build_env, suite: ['shell'], is_parallel: false, timeout: 180)
+endif

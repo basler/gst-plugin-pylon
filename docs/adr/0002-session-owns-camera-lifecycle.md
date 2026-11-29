@@ -39,7 +39,7 @@ Before the v2.0.0 hardening cleanup, configuration branching lived partly in
   - `gst_pylon_object_get_dimension_cache()`
   - `gst_pylon_object_take_offset_cache()`
   - `gst_pylon_object_get_enable_correction()` / `gst_pylon_object_set_enable_correction()`
-  - `gst_pylon_object_is_framerate_configured()` / `gst_pylon_object_mark_framerate_configured()`
+  - `gst_pylon_object_get_rate_settings()` / `gst_pylon_object_set_rate_settings()`
 - Child objects use `gst_object_set_parent()` for element-scoped error logging
   through `GST_OBJECT_PARENT`, not a custom owner pointer.
 

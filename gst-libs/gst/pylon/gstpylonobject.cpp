@@ -38,6 +38,7 @@
 #include "gstpylonfeaturewalker.h"
 #include "gstpylonobject.h"
 #include "gstpylonparamspecs.h"
+#include "gstpylonratewrite.h"
 
 #include <atomic>
 #include <exception>
@@ -58,7 +59,7 @@ typedef struct _GstPylonObjectPrivate {
   std::shared_ptr<std::recursive_mutex> camera_mutex;
   GenApi::INodeMap* nodemap;
   gboolean enable_correction;
-  gboolean framerate_configured;
+  GstPylonRateSettings rate_settings;
   dimension_t dimension_cache;
   GstPylonFramerateChangedCb framerate_changed_cb;
   gpointer framerate_changed_data;
@@ -298,21 +299,29 @@ void gst_pylon_object_set_pylon_feature<GGetDouble, Pylon::CFloatParameter>(
   Pylon::CFloatParameter param(*priv->nodemap, name);
   double gst_val = get_value(value);
   bool value_corrected = false;
-  if (priv->enable_correction &&
-      (gst_val > param.GetMax() || gst_val < param.GetMin())) {
-    value_corrected = true;
-    param.SetValue(
-        gst_val,
-        Pylon::EFloatValueCorrection::FloatValueCorrection_ClipToRange);
+  auto write = [&] {
+    if (priv->enable_correction &&
+        (gst_val > param.GetMax() || gst_val < param.GetMin())) {
+      value_corrected = true;
+      param.SetValue(
+          gst_val,
+          Pylon::EFloatValueCorrection::FloatValueCorrection_ClipToRange);
+    } else {
+      param.SetValue(gst_val);
+    }
+  };
+  const bool explicit_rate = gst_pylon_is_rate_feature(name);
+  if (explicit_rate) {
+    gst_pylon_write_explicit_rate(*priv->nodemap, write);
+    priv->rate_settings.enable = GstPylonRateSource::Child;
   } else {
-    param.SetValue(gst_val);
+    write();
   }
 
   GST_INFO("Set Feature %s: %s%s", name, param.ToString().c_str(),
            value_corrected ? " [corrected]" : "");
-  if (!g_strcmp0(name, "AcquisitionFrameRate") ||
-      !g_strcmp0(name, "AcquisitionFrameRateAbs")) {
-    priv->framerate_configured = TRUE;
+  if (explicit_rate) {
+    priv->rate_settings.rate = GstPylonRateSource::Child;
     if (priv->framerate_changed_cb) {
       priv->framerate_changed_cb(priv->framerate_changed_data,
                                  param.GetValue());
@@ -510,6 +519,11 @@ static void gst_pylon_object_set_property(GObject* object, guint property_id,
       case G_TYPE_BOOLEAN:
         gst_pylon_object_feature_set_value<GGetBool, Pylon::CBooleanParameter>(
             pspec, priv, selector_data, g_value_get_boolean, value);
+        if (!g_strcmp0(pspec->name, "AcquisitionFrameRateEnable")) {
+          priv->rate_settings.enable = GstPylonRateSource::Child;
+          if (priv->framerate_changed_cb)
+            priv->framerate_changed_cb(priv->framerate_changed_data, 0);
+        }
         break;
       case G_TYPE_DOUBLE:
         gst_pylon_object_feature_set_value<GGetDouble, Pylon::CFloatParameter>(
@@ -678,7 +692,7 @@ GObject* gst_pylon_object_new_for_schema(
   priv->camera_mutex = std::move(camera_mutex);
   priv->nodemap = &schema.node_map();
   priv->enable_correction = enable_correction;
-  priv->framerate_configured = FALSE;
+  priv->rate_settings = {};
   priv->framerate_changed_cb = NULL;
   priv->framerate_changed_data = NULL;
 
@@ -780,6 +794,11 @@ gboolean gst_pylon_object_execute_command(GObject* obj,
     }
 
     cmd.Execute();
+    if (feature == "UserSetLoad") {
+      priv->rate_settings = {};
+      if (priv->framerate_changed_cb)
+        priv->framerate_changed_cb(priv->framerate_changed_data, 0);
+    }
     GST_INFO("Executed GenICam Command %s", command_name);
     return TRUE;
   } catch (const GenICam::GenericException& e) {
@@ -848,22 +867,21 @@ void gst_pylon_object_take_offset_cache(GObject* obj, gint* offsetx,
   }
 }
 
-gboolean gst_pylon_object_is_framerate_configured(GObject* obj) {
-  g_return_val_if_fail(GST_IS_PYLON_OBJECT(obj), FALSE);
-
-  GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
-  return priv->framerate_configured;
+GstPylonRateSettings gst_pylon_object_get_rate_settings(GObject* obj) {
+  g_return_val_if_fail(GST_IS_PYLON_OBJECT(obj), GstPylonRateSettings{});
+  auto* priv = static_cast<GstPylonObjectPrivate*>(
+      gst_pylon_object_get_instance_private(GST_PYLON_OBJECT(obj)));
+  OptionalCameraLock lock(priv->camera_mutex);
+  return priv->rate_settings;
 }
 
-void gst_pylon_object_mark_framerate_configured(GObject* obj) {
+void gst_pylon_object_set_rate_settings(GObject* obj,
+                                        GstPylonRateSettings settings) {
   g_return_if_fail(GST_IS_PYLON_OBJECT(obj));
-
-  GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
-  priv->framerate_configured = TRUE;
+  auto* priv = static_cast<GstPylonObjectPrivate*>(
+      gst_pylon_object_get_instance_private(GST_PYLON_OBJECT(obj)));
+  OptionalCameraLock lock(priv->camera_mutex);
+  priv->rate_settings = settings;
 }
 
 static void gst_pylon_object_finalize(GObject* object) {

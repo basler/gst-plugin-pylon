@@ -70,15 +70,126 @@ gst-launch-1.0 pylonsrc device-user-name="top-left" ! videoconvert ! autovideosi
 
 ## Configuring the camera
 
-The configuration of the camera is defined by
-* gstreamer pipeline capabilities
-* the active UserSet or supplied PFS file
-* feature properties of the plugin
+### How camera settings are applied
+
+Use `user-set` and `pfs-location` to establish the camera configuration,
+`cam::` for individual camera features, and `stream::` for stream-grabber
+settings. Put requirements for the video that leaves `pylonsrc` in the
+downstream capsfilter, for example `video/x-raw,width=640,height=480,framerate=20/1`.
+
+**Before negotiation**
+
+1. **Select the device and configuration.** Set the device selector, `user-set`
+   and `pfs-location` before the first `cam::` or `stream::` access. Looking
+   up either child can open the camera even in `NULL`. Without child access,
+   the source opens it at startup. A caps query before opening returns the
+   source pad template.
+2. **Open the camera.** On cameras with writable user-set selection,
+   `pylonsrc` loads the requested user set (`Auto` selects the power-on
+   default). It then loads the optional PFS into the camera node map.
+   A partial PFS changes only the features it contains.
+3. **Apply child writes as the application issues them.** For example, set
+   `cam::ExposureAuto=Off` before writing `cam::ExposureTime` on cameras
+   that require manual exposure. A `stream::MaxTransferSize` write goes to
+   the stream grabber. Before grabbing, the source saves requested widths,
+   heights and offsets for use when the output dimensions are known. Startup
+   reuses an already-open session with unchanged configuration.
 
 ### Capabilities
 
-The pixel format, image width, image height and acquisition framerate ( FPS ) are set during capability negotiation.
+On a successful startup, the source and its peer exchange the following
+messages. Read the diagram from top to bottom. A **CAPS query** asks which
+formats are possible. A **CAPS event** announces the one fixed format that
+describes the following buffers. Queries can also occur earlier, during linking.
+[GStreamer negotiation](https://gstreamer.freedesktop.org/documentation/additional/design/negotiation.html)
 
+```mermaid
+sequenceDiagram
+    participant C as Basler camera
+    participant S as pylonsrc
+    participant D as Downstream
+    S->>D: STREAM_START
+    S->>D: CAPS query with camera capabilities
+    D-->>S: Compatible formats, sizes and rates
+    Note over S: Fixate remaining choices
+    S->>C: Apply fixed settings and start grabbing
+    S->>D: CAPS event with fixed output format
+    S->>D: ALLOCATION query for buffer requirements
+    S->>D: SEGMENT event
+    S->>D: First buffer
+```
+
+**What happens when settings overlap?** A fixed field in a capsfilter is a
+requirement. A list or range gives the source a choice. Fixation selects one
+value for each open field, then `set_caps` applies the result to the device.
+An empty intersection or a configuration the camera cannot apply fails startup
+and posts a clear warning on the bus.
+
+| Setting | How `pylonsrc` resolves it |
+|---|---|
+| Pixel format | Choose a camera pixel format that produces the negotiated GStreamer format. Keep the current camera format when compatible. For example, several Basler Mono formats can produce `GRAY16_LE`. |
+| Width and height | For a range, prefer the requested child dimensions or the camera's current dimensions. Fixed caps supply the final size. Apply pending `OffsetX` and `OffsetY` after setting that size. |
+| Free-running frame rate | By default, caps program the camera. An **activated** limiter (`cam::AcquisitionFrameRate`, or a PFS that leaves `AcquisitionFrameRateEnable` on) guides fixation; fixed caps must agree or startup fails. A user set alone does not own the rate. |
+| Externally triggered acquisition | Caps describe the nominal stream rate only. The trigger sets timing; buffer PTS follows arrival. Negotiation does not program the limiter from caps. |
+
+#### Frame rate recipes
+
+**Free-run at 20 fps.** Set only caps. `pylonsrc` enables the camera's
+frame-rate limiter when needed and programs 20 fps:
+
+```
+gst-launch-1.0 pylonsrc ! video/x-raw,framerate=20/1 ! videoconvert ! autovideosink
+```
+
+**Set the limit on the camera.** Write `cam::AcquisitionFrameRate=25`
+(legacy cameras: `AcquisitionFrameRateAbs`). That write turns the limiter on.
+A downstream range that includes 25 keeps `25/1`. Fixed caps that disagree
+fail negotiation with a warning that names both rates. A PFS that contains
+only the numeric rate behaves the same way.
+
+**pylon Viewer PFS.** Viewer “Save Features” often stores
+`AcquisitionFrameRateEnable=0` plus a dormant rate. That does **not** own
+free-run: caps still program the camera. If the PFS leaves the limiter
+**enabled** at a rate that disagrees with fixed caps, startup fails—match the
+caps, trim those features from the PFS, or set
+`cam::AcquisitionFrameRateEnable=false` after load.
+
+**External frame trigger.** Configure the trigger before starting. Leave the
+limiter off. Use `framerate=60/1` when downstream expects nominal 60 fps; a
+trigger at 60.0001 Hz then paces the camera directly. For irregular pulses,
+use `framerate=0/1` with peers that accept variable-rate video. If a user set
+or PFS left the limiter on, disable it with
+`cam::AcquisitionFrameRateEnable=false`.
+
+**Live changes.** Writing `cam::AcquisitionFrameRate` (or the enable switch)
+marks the pad for renegotiation. A range peer adopts the new rate. Fixed caps
+that no longer match fail with the same warning. Under an active frame
+trigger, limiter writes do not restart grabbing.
+
+**`gst-launch-1.0` property order.** Child properties are applied
+right-to-left. To end with the limiter off after setting a rate, put
+`cam::AcquisitionFrameRateEnable=false` **last** on the command line (or set
+rate, then disable, in API order).
+
+Loading a user set clears earlier explicit rate and switch ownership.
+[GStreamer negotiation](https://gstreamer.freedesktop.org/documentation/additional/design/negotiation.html)
+
+### Migrating from 1.x
+
+Most `gst-launch-1.0` and application pipelines keep working. Behavioral
+differences that matter:
+
+| Topic | 1.x | 2.0 |
+|---|---|---|
+| Free-run frame rate | Caps always overwrite the camera rate | Caps still program free-run unless the limiter was **explicitly activated** (`cam::` or PFS with Enable on). Then fixed caps must agree or negotiation fails with a warning |
+| Hardware trigger + caps | Caps also programmed the limiter | Caps are nominal; leave the limiter off (or disable it after a PFS/user set) |
+| `cam::AcquisitionFrameRate*` | Hidden on purpose | Exposed. Use caps for ordinary free-run; use `cam::` for an explicit limit or trigger safety ceiling |
+| `GstPylonMeta.block_id` | Image number | Transport BlockID (image number only as fallback) |
+| Buffer PTS | Dequeue time | Frame arrival time |
+| `gst-inspect-1.0` | Probed limits | Read-only by default (`GST_PYLON_PROBE_LIMITS=1` to probe) |
+| Feature caches | Shared camera/stream key in early 2.0 builds | Distinct keys; first warm inspect after upgrade may rebuild caches once |
+
+For automated drop-in checks see [A/B Backwards-Compatibility Proof](#ab-backwards-compatibility-proof-v110-vs-v200).
 
 #### Examples
 
@@ -260,7 +371,7 @@ The options for this property are:
 
 ### UserSet handling
 
-`pylonsrc` always loads a UserSet of the camera before applying any further properties.
+On cameras with writable user-set selection, `pylonsrc` loads the selected UserSet when opening the camera.
 
 This feature is controlled by the enumeration property `user-set`.
 
@@ -294,13 +405,13 @@ Use a PFS file with name `example-file-name.pfs` on a Basler ace camera:
 gst-launch-1.0 pylonsrc pfs-location=example-file-name.pfs ! videoconvert ! autovideosink
 ```
 
-**Important:** Using this property will result in overriding the camera features set by the `user-set` property if also specified.
+Entries in the PFS override the corresponding values from the loaded user set.
+For frame rate, only an **enabled** limiter in the PFS participates in
+free-run caps negotiation; see [Frame rate recipes](#frame-rate-recipes).
 
 An example on how to generate PFS files using pylon Viewer is documented in [Chapter Overview of the pylon Viewer](https://docs.baslerweb.com/overview-of-the-pylon-viewer#camera-menu) in the Basler product documentation.
 
 ### Features
-
-After applying the UserSet, the optional PFS file and the gstreamer properties, any other camera feature gets applied.
 
 The `pylonsrc` plugin dynamically exposes all features of the camera as gstreamer [child properties](https://gstreamer.freedesktop.org/documentation/gstreamer/gstchildproxy.html?gi-language=c) with the prefix `cam::` and all stream grabber parameters with the prefix `stream::`
 
@@ -651,6 +762,13 @@ DeepStream tarball, so CI downloads that Jetson package as a build input only.
 They do not execute NVMM and their `.deb` files are deliberately not published.
 Runtime qualification requires a real Jetson worker.
 
+The default Jetson build uses shared CUDA runtime linkage. Deployments using
+a static CUDA runtime can put a toolkit-specific `cudart.pc` on
+`PKG_CONFIG_PATH` before configuring Meson. Its link flags must include
+`cudart_static` and its platform dependencies. Verify the resulting plugin
+with `readelf -d libgstpylon.so` and run an NVMM pipeline on the target.
+A dedicated Meson linkage option is a packaging follow-up.
+
 DeepStream 6.3 is not in this matrix because its JetPack 5.1.2 image provides
 GStreamer 1.16, while this plug-in requires GStreamer 1.20 or newer.
 
@@ -961,6 +1079,12 @@ PYLON_ROOT=/opt/pylon python3 tests/compat/bench_ab_v1_vs_v2.py --v2-build build
 # Connected physical USB3 / GigE cameras
 PYLON_ROOT=/opt/pylon python3 tests/compat/bench_ab_v1_vs_v2.py --v2-build build --serial <SERIAL_1> --serial <SERIAL_2>
 ```
+
+The camera and stream grabber have separate feature and inspection cache files.
+Existing v2 development caches rebuild once. If every restart is cold, run
+with `GST_DEBUG=pylonsrc:2` as the service user. Cache-write warnings include
+the failed path and the filesystem error. Check that this user can write to
+`$XDG_CACHE_HOME/gstpylon` (normally `~/.cache/gstpylon`).
 
 For physical USB3/GigE, line-scan, and Jetson NVMM release verification, see [tests/compat/HARDWARE_SIGNOFF.md](tests/compat/HARDWARE_SIGNOFF.md).
 
