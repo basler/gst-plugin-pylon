@@ -337,6 +337,15 @@ jobs:
         run: |
           python3 tools/test_installed_plugin.py builddir_gcc
 
+      - name: Build and run Rust examples (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          export PYLON_ROOT=/opt/pylon
+          export GST_PLUGIN_PATH_1_0="$PWD/builddir_gcc/ext/pylon"
+          export LD_LIBRARY_PATH="$PWD/builddir_gcc/gst-libs/gst/pylon:/opt/pylon/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo run --manifest-path tests/examples/rust/Cargo.toml --bin reconfigure_exposure_gain
+          cargo run --manifest-path tests/examples/rust/Cargo.toml --bin appsink_and_bus
+
       - name: A/B backwards-compatibility proof vs v1.1.0 (x86_64)
         if: matrix.arch == 'x86_64'
         run: |

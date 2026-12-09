@@ -245,6 +245,16 @@ if command -v python3 >/dev/null 2>&1 || [[ -x /usr/bin/python3 ]]; then
       "$PYTHON_GI" "$SCRIPT_DIR/nvmm_full_range_contract.py" \
         --serial "$EMU_SERIAL_0"
 
+    # Programming examples smoke tests (CamEmu)
+    expect_ok "example_py_reconfigure_exposure_gain" \
+      "$PYTHON_GI" "$SCRIPT_DIR/../examples/python/reconfigure_exposure_gain.py"
+
+    expect_ok "example_py_appsink_frames" \
+      "$PYTHON_GI" "$SCRIPT_DIR/../examples/python/appsink_frames.py" --frames 5
+
+    expect_ok "example_py_software_trigger" \
+      "$PYTHON_GI" "$SCRIPT_DIR/../examples/python/software_trigger.py" --frames 3
+
     # Pipe FD / VmRSS sampling uses /proc (Linux). Camemu itself is
     # cross-platform; skip only this check elsewhere.
     if [[ -d /proc/self/fd ]]; then
