@@ -12,6 +12,7 @@
 
 #include <GenApi/GenApi.h>
 #include <gst/pylon/gstpylonintrospection.h>
+#include <gst/pylon/gstpylonmetaprivate.h>
 #include <gst/pylon/gstpylonobject.h>
 #include <gst/pylon/gstpylonratewrite.h>
 
@@ -272,6 +273,201 @@ static void TestLegacyFramerate() {
   g_object_unref(child);
 }
 
+static const char* kChunkAndLimitXml =
+    R"XML(<?xml version="1.0" encoding="utf-8"?>
+<RegisterDescription ModelName="SyntheticProbeCam" VendorName="Basler"
+  StandardNameSpace="None" SchemaMajorVersion="1" SchemaMinorVersion="1"
+  SchemaSubMinorVersion="0" MajorVersion="1" MinorVersion="0" SubMinorVersion="0"
+  ToolTip="Synthetic chunk and limit probe nodemap"
+  ProductGuid="00000000-0000-0000-0000-000000000010"
+  VersionGuid="00000000-0000-0000-0000-000000000011"
+  xmlns="http://www.genicam.org/GenApi/Version_1_1">
+
+  <Category Name="Root">
+    <pFeature>ChunkInt</pFeature>
+    <pFeature>ChunkFloat</pFeature>
+    <pFeature>ChunkBool</pFeature>
+    <pFeature>ChunkEnum</pFeature>
+    <pFeature>ChunkSelector</pFeature>
+    <pFeature>ChunkSelectedInt</pFeature>
+    <pFeature>ChunkCmd</pFeature>
+    <pFeature>ModeEnum</pFeature>
+    <pFeature>BoostBool</pFeature>
+    <pFeature>ProbedInt</pFeature>
+    <pFeature>ProbedFloat</pFeature>
+  </Category>
+
+  <Integer Name="ChunkInt">
+    <Value>12345</Value>
+    <Min>0</Min>
+    <Max>100000</Max>
+  </Integer>
+
+  <Float Name="ChunkFloat">
+    <Value>3.5</Value>
+    <Min>0.0</Min>
+    <Max>100.0</Max>
+  </Float>
+
+  <Boolean Name="ChunkBool">
+    <pValue>ChunkBoolReg</pValue>
+  </Boolean>
+  <Integer Name="ChunkBoolReg"><Value>1</Value><Min>0</Min><Max>1</Max></Integer>
+
+  <Enumeration Name="ChunkEnum">
+    <EnumEntry Name="EntryA"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="EntryB"><Value>1</Value></EnumEntry>
+    <pValue>ChunkEnumReg</pValue>
+  </Enumeration>
+  <Integer Name="ChunkEnumReg"><Value>1</Value><Min>0</Min><Max>1</Max></Integer>
+
+  <Enumeration Name="ChunkSelector">
+    <EnumEntry Name="GainAll"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="GainRed"><Value>1</Value></EnumEntry>
+    <pValue>ChunkSelectorReg</pValue>
+    <pSelected>ChunkSelectedInt</pSelected>
+  </Enumeration>
+  <Integer Name="ChunkSelectorReg"><Value>0</Value><Min>0</Min><Max>1</Max></Integer>
+
+  <Integer Name="ChunkSelectedInt">
+    <Value>77</Value>
+    <Min>0</Min>
+    <Max>100</Max>
+  </Integer>
+
+  <Command Name="ChunkCmd">
+    <pValue>ChunkCmdReg</pValue>
+    <CommandValue>1</CommandValue>
+  </Command>
+  <Integer Name="ChunkCmdReg"><Value>0</Value></Integer>
+
+  <Enumeration Name="ModeEnum">
+    <EnumEntry Name="Low"><Value>0</Value></EnumEntry>
+    <EnumEntry Name="High"><Value>1</Value></EnumEntry>
+    <pValue>ModeEnumReg</pValue>
+  </Enumeration>
+  <Integer Name="ModeEnumReg"><Value>0</Value><Min>0</Min><Max>1</Max></Integer>
+
+  <Boolean Name="BoostBool">
+    <pValue>BoostBoolReg</pValue>
+  </Boolean>
+  <Integer Name="BoostBoolReg"><Value>0</Value><Min>0</Min><Max>1</Max></Integer>
+
+  <IntSwissKnife Name="ProbedIntMin">
+    <pVariable Name="M">ModeEnumReg</pVariable>
+    <Formula>(M = 0) ? 10 : 50</Formula>
+  </IntSwissKnife>
+
+  <IntSwissKnife Name="ProbedIntMax">
+    <pVariable Name="M">ModeEnumReg</pVariable>
+    <pVariable Name="B">BoostBoolReg</pVariable>
+    <Formula>(M = 0) ? ((B = 0) ? 100 : 200) : ((B = 0) ? 300 : 400)</Formula>
+  </IntSwissKnife>
+
+  <Integer Name="ProbedInt">
+    <Value>60</Value>
+    <pMin>ProbedIntMin</pMin>
+    <pMax>ProbedIntMax</pMax>
+  </Integer>
+
+  <SwissKnife Name="ProbedFloatMin">
+    <pVariable Name="M">ModeEnumReg</pVariable>
+    <Formula>(M = 0) ? 1.5 : 5.0</Formula>
+  </SwissKnife>
+
+  <SwissKnife Name="ProbedFloatMax">
+    <pVariable Name="M">ModeEnumReg</pVariable>
+    <pVariable Name="B">BoostBoolReg</pVariable>
+    <Formula>(M = 0) ? 10.0 : ((B = 0) ? 20.0 : 50.5)</Formula>
+  </SwissKnife>
+
+  <Float Name="ProbedFloat">
+    <Value>6.0</Value>
+    <pMin>ProbedFloatMin</pMin>
+    <pMax>ProbedFloatMax</pMax>
+  </Float>
+</RegisterDescription>
+)XML";
+
+static void TestChunkExtraction() {
+  GenApi::CNodeMapRef map;
+  map._LoadXMLFromString(kChunkAndLimitXml);
+
+  GstStructure* st = gst_structure_new_empty("meta/x-pylon");
+  gst_pylon_meta_fill_chunks_from_nodemap(st, *map._Ptr);
+
+  gint64 iv = 0;
+  gdouble dv = 0.0;
+  gboolean bv = FALSE;
+  const gchar* sv = nullptr;
+
+  CHECK(gst_structure_get_int64(st, "ChunkInt", &iv) && iv == 12345,
+        "chunk extraction reads integer node");
+  CHECK(gst_structure_get_double(st, "ChunkFloat", &dv) && dv == 3.5,
+        "chunk extraction reads float node");
+  CHECK(gst_structure_get_boolean(st, "ChunkBool", &bv) && bv == TRUE,
+        "chunk extraction reads boolean node");
+  sv = gst_structure_get_string(st, "ChunkEnum");
+  CHECK(sv != nullptr && std::strcmp(sv, "EntryB") == 0,
+        "chunk extraction reads enumeration node");
+  CHECK(
+      gst_structure_get_int64(st, "ChunkSelectedInt-GainAll", &iv) && iv == 77,
+      "chunk extraction reads selector-indexed GainAll");
+  CHECK(
+      gst_structure_get_int64(st, "ChunkSelectedInt-GainRed", &iv) && iv == 77,
+      "chunk extraction reads selector-indexed GainRed");
+  CHECK(!gst_structure_has_field(st, "ChunkCmd"),
+        "chunk extraction skips unsupported command node");
+
+  gst_structure_free(st);
+}
+
+static void TestLimitProbe() {
+  GenApi::CNodeMapRef map;
+  map._LoadXMLFromString(kChunkAndLimitXml);
+
+  gchar* tmp_cache = g_dir_make_tmp("gstpylon-probe-test-XXXXXX", nullptr);
+  CHECK(tmp_cache != nullptr, "created temp cache dir for limit probe");
+  g_setenv("XDG_CACHE_HOME", tmp_cache, TRUE);
+  g_setenv("GST_PYLON_PROBE_LIMITS", "1", TRUE);
+
+  GstPylonCache cache("SyntheticLimitProbe");
+  GstPylonObjectSchema schema{"SyntheticLimitProbe", "SyntheticLimitProbe",
+                              &cache, map._Ptr};
+  GObject* obj = gst_pylon_object_new_for_schema(nullptr, schema, false);
+  CHECK(obj != nullptr, "introspected SyntheticLimitProbe with PROBE_LIMITS=1");
+
+  GParamSpec* int_pspec =
+      g_object_class_find_property(G_OBJECT_GET_CLASS(obj), "ProbedInt");
+  CHECK(int_pspec != nullptr && G_IS_PARAM_SPEC_INT64(int_pspec),
+        "ProbedInt property registered as int64");
+  if (int_pspec && G_IS_PARAM_SPEC_INT64(int_pspec)) {
+    auto* p = G_PARAM_SPEC_INT64(int_pspec);
+    CHECK(p->minimum == 10 && p->maximum == 100,
+          "integer limit probe resolves computed SwissKnife bounds [10, 100]");
+  }
+
+  GParamSpec* flt_pspec =
+      g_object_class_find_property(G_OBJECT_GET_CLASS(obj), "ProbedFloat");
+  CHECK(flt_pspec != nullptr && G_IS_PARAM_SPEC_DOUBLE(flt_pspec),
+        "ProbedFloat property registered as double");
+  if (flt_pspec && G_IS_PARAM_SPEC_DOUBLE(flt_pspec)) {
+    auto* p = G_PARAM_SPEC_DOUBLE(flt_pspec);
+    CHECK(p->minimum == 1.5 && p->maximum == 10.0,
+          "double limit probe resolves computed SwissKnife bounds [1.5, 10.0]");
+  }
+
+  /* Original invalidator values must be restored after probing */
+  Pylon::CEnumParameter mode(*map._Ptr, "ModeEnum");
+  Pylon::CBooleanParameter boost(*map._Ptr, "BoostBool");
+  CHECK(mode.GetValue() == "Low" && !boost.GetValue(),
+        "limit probe restores original invalidator settings");
+
+  g_object_unref(obj);
+  g_unsetenv("GST_PYLON_PROBE_LIMITS");
+  g_free(tmp_cache);
+}
+
 int main(int argc, char** argv) {
   gst_init(&argc, &argv);
 
@@ -281,6 +477,8 @@ int main(int argc, char** argv) {
     TestUnknownSelectorThrowsCleanly();
     TestSecondChildWritableScan();
     TestWideIntegerSelectorRegistration();
+    TestChunkExtraction();
+    TestLimitProbe();
   } catch (const GenICam::GenericException& e) {
     std::fprintf(stderr, "Uncaught GenICam exception: %s\n",
                  e.GetDescription());

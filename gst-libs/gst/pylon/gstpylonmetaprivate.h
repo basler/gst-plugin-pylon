@@ -39,12 +39,15 @@
 #include <gst/pylon/gstpylonmeta.h>
 
 EXT_PYLONSRC_API void gst_buffer_add_pylon_meta(
-    GstBuffer *buffer,
-    const Pylon::CBaslerUniversalGrabResultPtr &grab_result_ptr);
+    GstBuffer* buffer,
+    const Pylon::CBaslerUniversalGrabResultPtr& grab_result_ptr);
 
 EXT_PYLONSRC_API void gst_buffer_add_pylon_meta_with_stride(
-    GstBuffer *buffer,
-    const Pylon::CBaslerUniversalGrabResultPtr &grab_result_ptr,
+    GstBuffer* buffer,
+    const Pylon::CBaslerUniversalGrabResultPtr& grab_result_ptr,
     gsize override_stride);
+
+EXT_PYLONSRC_API void gst_pylon_meta_fill_chunks_from_nodemap(
+    GstStructure* st, GenApi::INodeMap& chunk_nodemap);
 
 #endif

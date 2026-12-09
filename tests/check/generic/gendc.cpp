@@ -36,6 +36,7 @@
 #include "gstpylongendc.h"
 
 #include <glib/gstdio.h>
+#include <gst/pylon/gstpylonmetaprivate.h>
 #include <pylon/BaslerUniversalInstantCamera.h>
 
 #include <cstdio>
@@ -106,6 +107,26 @@ int main(int argc, char** argv) {
           "regular payload geometry matches");
     CHECK(plain.size == 64 * 48, "regular payload size matches");
     CHECK(plain.stride == 64, "regular payload stride matches");
+  }
+
+  /* Verify gst_buffer_add_pylon_meta and override_stride geometry extraction */
+  {
+    GstBuffer* buf_default = gst_buffer_new();
+    gst_buffer_add_pylon_meta(buf_default, live_res);
+    GstPylonMeta* meta = gst_buffer_get_pylon_meta(buf_default);
+    CHECK(meta != nullptr, "gst_buffer_add_pylon_meta attaches meta");
+    CHECK(meta->stride == 64, "default meta stride == 64");
+    CHECK(
+        meta->image_number == static_cast<guint64>(live_res->GetImageNumber()),
+        "meta image_number matches grab result");
+    gst_buffer_unref(buf_default);
+
+    GstBuffer* buf_override = gst_buffer_new();
+    gst_buffer_add_pylon_meta_with_stride(buf_override, live_res, 96);
+    GstPylonMeta* meta_ov = gst_buffer_get_pylon_meta(buf_override);
+    CHECK(meta_ov != nullptr, "override stride meta attached");
+    CHECK(meta_ov->stride == 96, "override stride respected");
+    gst_buffer_unref(buf_override);
   }
 
   gchar* tmp_dir = g_dir_make_tmp("gstpylon-gendc-XXXXXX", nullptr);

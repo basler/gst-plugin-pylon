@@ -139,14 +139,10 @@ static void gst_pylon_meta_add_chunk_as_meta(GstStructure* st,
   g_free(name);
 }
 
-static void gst_pylon_meta_fill_result_chunks(
-    GstPylonMeta* self,
-    const Pylon::CBaslerUniversalGrabResultPtr& grab_result_ptr) {
-  g_return_if_fail(self);
+void gst_pylon_meta_fill_chunks_from_nodemap(GstStructure* st,
+                                             GenApi::INodeMap& chunk_nodemap) {
+  g_return_if_fail(st);
 
-  GstStructure* st = self->chunks;
-
-  GenApi::INodeMap& chunk_nodemap = grab_result_ptr->GetChunkDataNodeMap();
   GenApi::NodeList_t chunk_nodes;
   chunk_nodemap.GetNodes(chunk_nodes);
 
@@ -186,6 +182,14 @@ static void gst_pylon_meta_fill_result_chunks(
       gst_pylon_meta_add_chunk_as_meta(st, node, selector_node, selector_value);
     }
   }
+}
+
+static void gst_pylon_meta_fill_result_chunks(
+    GstPylonMeta* self,
+    const Pylon::CBaslerUniversalGrabResultPtr& grab_result_ptr) {
+  g_return_if_fail(self);
+  gst_pylon_meta_fill_chunks_from_nodemap(
+      self->chunks, grab_result_ptr->GetChunkDataNodeMap());
 }
 
 /* Extract image metadata from either a regular image grab result or a GenDC

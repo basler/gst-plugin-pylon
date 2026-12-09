@@ -134,6 +134,14 @@ expect_output "inspect_has_child_properties" "cam|stream" \
 expect_output "inspect_has_max_pending_frames_property" "max-pending-frames" \
   gst-inspect-1.0 pylonsrc
 
+expect_ok "inspect_with_probe_limits" \
+  bash -c '
+    rm -rf "${TMPDIR:-/tmp}/gstpylon-probe-cache-$$"
+    export XDG_CACHE_HOME="${TMPDIR:-/tmp}/gstpylon-probe-cache-$$"
+    trap "rm -rf \"$XDG_CACHE_HOME\"" EXIT
+    GST_PYLON_PROBE_LIMITS=1 gst-inspect-1.0 pylonsrc >/dev/null
+  '
+
 # Pin system memory. NVMM is first in the pad template, so `pylonsrc ! fakesink`
 # would otherwise pick memory:NVMM and call NvBufSurfaceAllocate (fails under
 # fakeroot / dpkg-buildpackage, and is too heavy for 8 GB Jetson test runs).
