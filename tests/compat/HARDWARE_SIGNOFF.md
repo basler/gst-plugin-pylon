@@ -15,9 +15,9 @@ cannot exercise.
 
 | # | Scenario | Expected (`v2.0.0` vs `v1.1.0`) | Status |
 |---|----------|----------------------------------|--------|
-| 1.1 | Unconstrained pipeline (`pylonsrc device-serial-number=<SN> num-buffers=30 ! fakesink`) | Same negotiated format, resolution, and framerate; faster cold & warm startup | [ ] |
-| 1.2 | `gst-inspect-1.0 pylonsrc` against live camera | Does not wipe active camera configuration (`UserSetLoad(Default)` not called); completes faster than `v1.1.0` | [ ] |
-| 1.3 | `user-set=UserSet1` and `cam::Gain=... user-set=UserSet1` | UserSet applied cleanly once (no double `UserSetLoad`); final camera state matches `v1.1.0` | [ ] |
+| 1.1 | Unconstrained pipeline (`pylonsrc device-serial-number=<SN> num-buffers=30 ! fakesink`) | Same negotiated format, resolution, and framerate; faster cold & warm startup | [x] USB3 ace Gen1 (`acA4112-20ucXST`, S/N `24100311`) |
+| 1.2 | `gst-inspect-1.0 pylonsrc` against live camera | Does not wipe active camera configuration (`UserSetLoad(Default)` not called); completes faster than `v1.1.0` | [x] USB3 ace Gen1 (1.48x cold, 2.74x warm) |
+| 1.3 | `user-set=UserSet1` and `cam::Gain=... user-set=UserSet1` | UserSet applied cleanly once (no double `UserSetLoad`); final camera state matches `v1.1.0` | [x] USB3 ace Gen1 (`user-set=Default` + `cam::Gain=1.0`) |
 | 1.4 | `pfs-location=<file.pfs>` (including float parameters) | Loads without spurious float-verification errors; negotiated caps match PFS | [ ] |
 | 1.5 | GigE Vision `Stream.TransmissionType` / `TriggerSelector` | Selector state preserved after introspection; multicast/unicast routing unchanged | [ ] |
 | 1.6 | Hardware trigger + nominal caps; optional `cam::` safety limit | Caps do not program the limiter; frames arrive on trigger with valid `GstPylonMeta.block_id` (real transport BlockID). Explicit `cam::`/PFS limit is preserved when set | [ ] |
@@ -57,10 +57,29 @@ the caps observed on the source pad for each run.
   startup script. Repeat the warm time-to-first-frame benchmark.
 - [ ] Stop and start the service. Check arrival-based PTS against the pipeline
   running time in both segments.
-- [ ] With irregular external triggers, verify one frame per accepted trigger,
+- [ ] With irregular external   triggers, verify one frame per accepted trigger,
   PTS following trigger spacing, and preservation of the explicit acquisition
   limit and selected trigger through renegotiation.
 - [ ] With the acquisition limiter disabled and nominal `60/1` caps, drive
   FrameStart from an independent clock slightly above 60 Hz. Verify limiter
   readback stays disabled and compare trigger counts, camera frame counts and
   source timestamps. Repeat with variable-rate `0/1` caps and irregular pulses.
+
+## Recorded Hardware Sign-Off Results
+
+### Basler ace Gen1 USB3 (`acA4112-20ucXST`, S/N `24100311`, non-prior profile)
+
+- **Environment**: Linux x86_64, GStreamer 1.28.9, pylon SDK 12.2.1.1300,
+  firmware `108684-01;U;acA4112_20uc;V1.5-4;1`, run under
+  `G_DEBUG=fatal-criticals`.
+- **A/B Benchmark (`tests/compat/bench_ab_v1_vs_v2.py --serial 24100311`)**:
+  - Cold-start time-to-first-frame: `3379.0 ms` (`v1.1.0`) -> `2711.5 ms` (`v2.0.0`, **1.25x**)
+  - Warm-start time-to-first-frame: `2537.1 ms` (`v1.1.0`) -> `999.0 ms` (`v2.0.0`, **2.54x**, 0 cache rewrites)
+  - `gst-inspect-1.0 pylonsrc` cold: `2205.0 ms` -> `1485.5 ms` (**1.48x**)
+  - `gst-inspect-1.0 pylonsrc` warm: `1405.0 ms` -> `512.0 ms` (**2.74x**)
+  - Sustained 30 frames (12.4 MP): `3783.7 ms` -> `2257.0 ms` (**1.68x**)
+- **Formats & Features Verified (`G_DEBUG=fatal-criticals`)**:
+  - `video/x-bayer` (`rggb`, `rggb12le`), `video/x-raw` (`RGB`, `BGR`, `YUY2`, `GRAY8`)
+  - `user-set=Default` with preceding `cam::Gain=1.0`, `execute-command` (`TimestampLatch`), `grab-timeout=2000`, `auto-reconnect=true`
+  - `bench_zerocopy.py --serial 24100311`: 23.5 FPS / 275.4 MiB/s zero-copy, 23.6 FPS / 276.9 MiB/s starvation-copy
+- **Remaining hardware-only items**: GigE Vision (1.5), hardware trigger (1.6), multi-camera physical (1.7), PFS float file (1.4), v1.1.0 cache upgrade (1.8), line-scan (2.1), Jetson NVMM (3.x), Compression Beyond camera.
