@@ -23,6 +23,7 @@ pylon_sources = [
   'gstpyloncaps.cpp',
   'gstpylonframerate.cpp',
   'gstpyloncapture.cpp',
+  'gstpyloncapturehelpers.cpp',
   'gstpylondeviceprovider.cpp',
   'gstpylondisconnecthandler.cpp',
   'gstpylonimagehandler.cpp',

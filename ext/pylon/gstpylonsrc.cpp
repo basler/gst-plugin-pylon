@@ -51,6 +51,7 @@
 #include "gst/pylon/gstpylondebug.h"
 #include "gst/pylon/gstpylonmeta.h"
 #include "gst/pylon/gstpylonobject.h"
+#include "gstpyloncapturehelpers.h"
 #include "gstpyloninspect.h"
 #include "gstpylonruntime.h"
 #include "gstpylonsession.h"
@@ -77,6 +78,8 @@ struct _GstPylonSrc {
   /* Downstream advertised GstVideoMeta support in the allocation query. If it
    * did not, padded frames are repacked to the tight stride. */
   gboolean downstream_video_meta;
+  GstBufferPool* repack_pool;
+  gsize repack_pool_size;
 
   gchar* device_user_name;
   gchar* device_serial_number;
@@ -92,6 +95,9 @@ struct _GstPylonSrc {
 #ifdef NVMM_ENABLED
   GstPylonNvsurfaceLayoutEnum nvsurface_layout;
   guint gpu_id;
+#endif
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+  gint test_fail_next_grabs;
 #endif
 };
 
@@ -721,6 +727,7 @@ static void gst_pylon_src_finalize(GObject* object) {
   /* Clean up any session opened early via GstChildProxy in NULL state if the
    * element was unreffed without ever transitioning READY -> NULL (stop). */
   g_mutex_lock(&self->session_lock);
+  gst_pylon_release_buffer_pool(&self->repack_pool, &self->repack_pool_size);
   if (self->session) {
     gst_pylon_src_discard_session(self);
   }
@@ -1207,6 +1214,12 @@ static gboolean gst_pylon_src_create_session(GstPylonSrc* self,
 
   if (!*error) {
     self->session = std::move(new_session);
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+    if (self->test_fail_next_grabs > 0) {
+      self->session->TestFailNextGrabs(self->test_fail_next_grabs);
+      self->test_fail_next_grabs = 0;
+    }
+#endif
   }
 
 out:
@@ -1365,6 +1378,7 @@ static gboolean gst_pylon_src_stop(GstBaseSrc* src) {
   gboolean ret = TRUE;
 
   g_mutex_lock(&self->session_lock);
+  gst_pylon_release_buffer_pool(&self->repack_pool, &self->repack_pool_size);
   try {
     GST_INFO_OBJECT(self, "Stopping camera device");
 
@@ -1476,6 +1490,19 @@ static gboolean gst_pylon_src_query(GstBaseSrc* src, GstQuery* query) {
         gst_structure_get_boolean(st, "enable", &enable);
         gst_pylon_object_test_set_inject_std_exception(enable);
         res = TRUE;
+      } else if (st &&
+                 gst_structure_has_name(st, "pylonsrc-test-fail-next-grabs")) {
+        gint count = 0;
+        gst_structure_get_int(st, "count", &count);
+        g_mutex_lock(&self->session_lock);
+        if (self->session) {
+          self->session->TestFailNextGrabs(count);
+          self->test_fail_next_grabs = 0;
+        } else {
+          self->test_fail_next_grabs = count;
+        }
+        res = TRUE;
+        g_mutex_unlock(&self->session_lock);
       } else {
         res = GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->query(src, query);
       }
@@ -1567,55 +1594,12 @@ static void gst_pylon_src_add_metadata(GstPylonSrc* self, GstBuffer* buf,
  * format. If the camera pads rows, repack into a tightly packed buffer. */
 static GstBuffer* gst_pylon_src_repack_padded(GstPylonSrc* self,
                                               GstBuffer* buf) {
-  const GstVideoInfo* vi = &self->video_info;
-  GstPylonMeta* meta = gst_buffer_get_pylon_meta(buf);
-
-  if (self->downstream_video_meta || !meta || meta->stride == 0 ||
-      GST_VIDEO_INFO_FORMAT(vi) == GST_VIDEO_FORMAT_UNKNOWN ||
-      GST_VIDEO_INFO_N_PLANES(vi) != 1) {
-    return buf;
+  GstBuffer* out = gst_pylon_repack_padded_buffer(
+      &self->video_info, self->downstream_video_meta, &self->repack_pool,
+      &self->repack_pool_size, buf);
+  if (out != buf) {
+    GST_LOG_OBJECT(self, "Repacked padded frame to tight stride");
   }
-
-  const gsize tight = static_cast<gsize>(GST_VIDEO_INFO_PLANE_STRIDE(vi, 0));
-  if (meta->stride == tight) {
-    return buf;
-  }
-
-  const guint height = GST_VIDEO_INFO_HEIGHT(vi);
-  const gsize row = std::min<gsize>(tight, meta->stride);
-  GstBuffer* out = gst_buffer_new_allocate(NULL, tight * height, NULL);
-  GstMapInfo in_map, out_map;
-
-  if (!gst_buffer_map(buf, &in_map, GST_MAP_READ)) {
-    gst_buffer_unref(out);
-    return buf;
-  }
-  if (in_map.size < meta->stride * (height - 1) + row ||
-      !gst_buffer_map(out, &out_map, GST_MAP_WRITE)) {
-    gst_buffer_unmap(buf, &in_map);
-    gst_buffer_unref(out);
-    return buf;
-  }
-
-  for (guint y = 0; y < height; ++y) {
-    memcpy(out_map.data + y * tight, in_map.data + y * meta->stride, row);
-  }
-  gst_buffer_unmap(out, &out_map);
-  gst_buffer_unmap(buf, &in_map);
-
-  gst_buffer_copy_into(out, buf,
-                       static_cast<GstBufferCopyFlags>(GST_BUFFER_COPY_FLAGS |
-                                                       GST_BUFFER_COPY_META),
-                       0, -1);
-  GstPylonMeta* new_meta = gst_buffer_get_pylon_meta(out);
-  if (new_meta) {
-    new_meta->stride = tight;
-  }
-  gst_buffer_unref(buf);
-  GST_LOG_OBJECT(self,
-                 "Repacked padded frame (stride %" G_GSIZE_FORMAT
-                 " -> %" G_GSIZE_FORMAT ")",
-                 meta->stride, tight);
   return out;
 }
 

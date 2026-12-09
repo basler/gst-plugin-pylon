@@ -116,6 +116,7 @@ class GstPylonSession {
 
 #ifdef GST_PYLON_ENABLE_TEST_HOOKS
   void TestTriggerDisconnect();
+  void TestFailNextGrabs(int count);
 #endif
 
  private:
@@ -182,16 +183,22 @@ class GstPylonSession {
   /* Zero-copy buffers held downstream. When it approaches the stream
    * grabber's MaxNumBuffer the camera would run out of buffers, so frames are
    * copied instead (see Capture). */
-  std::shared_ptr<std::atomic<int>> in_flight =
-      std::make_shared<std::atomic<int>>(0);
+  std::shared_ptr<struct GstPylonBufferContext> buffer_context;
   std::atomic<int> max_in_flight{INT_MAX};
 
   GstPylonBufferRef* NewBufferRef(Pylon::CBaslerUniversalGrabResultPtr&& grab);
+
+  GstBufferPool* copy_pool = nullptr;
+  gsize copy_pool_size = 0;
 
   Pylon::CImageDecompressor decompressor;
   Pylon::CImageFormatConverter mono_unpacker;
   bool compression_active = false;
   std::vector<uint8_t> decomp_scratch_buf;
+
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+  std::atomic<int> test_fail_next_grabs{0};
+#endif
 
 #ifdef NVMM_ENABLED
   GstPylonNvsurfaceLayoutEnum nvsurface_layout = PROP_NVSURFACE_LAYOUT_DEFAULT;
@@ -199,14 +206,24 @@ class GstPylonSession {
 #endif
 };
 
-/* Member order is load-bearing: grab_result is destroyed first, then
- * buffer_factory, then runtime (PylonTerminate). */
-struct GstPylonBufferRef {
+/* Shared immutable ownership context for zero-copy buffers. Member order is
+ * load-bearing: buffer_factory is destroyed before runtime (PylonTerminate). */
+struct GstPylonBufferContext {
+  GstPylonBufferContext(std::shared_ptr<GstPylonRuntime> rt,
+                        std::shared_ptr<GstPylonBufferFactory> bf)
+      : runtime(std::move(rt)), buffer_factory(std::move(bf)) {}
+
   std::shared_ptr<GstPylonRuntime> runtime;
   std::shared_ptr<GstPylonBufferFactory> buffer_factory;
   /* Counts zero-copy buffers currently held downstream; decremented when the
    * GstBuffer is released. */
-  std::shared_ptr<std::atomic<int>> in_flight;
+  std::atomic<int> in_flight{0};
+};
+
+/* Member order is load-bearing: grab_result is destroyed first, then
+ * context (buffer_factory -> runtime / PylonTerminate). */
+struct GstPylonBufferRef {
+  std::shared_ptr<GstPylonBufferContext> context;
   Pylon::CBaslerUniversalGrabResultPtr grab_result;
 };
 

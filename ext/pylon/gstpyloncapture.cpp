@@ -45,6 +45,7 @@
 #include "gst/pylon/gstpylonincludes.h"
 #include "gst/pylon/gstpylonmetaprivate.h"
 #include "gst/pylon/gstpylonobject.h"
+#include "gstpyloncapturehelpers.h"
 #include "gstpylondisconnecthandler.h"
 #include "gstpylongendc.h"
 #include "gstpylonimagehandler.h"
@@ -94,9 +95,12 @@ class ScopedGstBufferMap {
 
 GstPylonBufferRef* GstPylonSession::NewBufferRef(
     Pylon::CBaslerUniversalGrabResultPtr&& grab) {
-  in_flight->fetch_add(1, std::memory_order_relaxed);
-  return new GstPylonBufferRef{runtime, buffer_factory, in_flight,
-                               std::move(grab)};
+  if (!buffer_context) {
+    buffer_context =
+        std::make_shared<GstPylonBufferContext>(runtime, buffer_factory);
+  }
+  buffer_context->in_flight.fetch_add(1, std::memory_order_relaxed);
+  return new GstPylonBufferRef{buffer_context, std::move(grab)};
 }
 
 void GstPylonSession::AddResultMeta(
@@ -111,8 +115,8 @@ static void free_ptr_grab_result(gpointer data) {
   g_return_if_fail(data);
 
   auto* ref = static_cast<GstPylonBufferRef*>(data);
-  if (ref->in_flight) {
-    ref->in_flight->fetch_sub(1, std::memory_order_relaxed);
+  if (ref->context) {
+    ref->context->in_flight.fetch_sub(1, std::memory_order_relaxed);
   }
   delete ref;
 }
@@ -131,61 +135,20 @@ static void gst_pylon_post_capture_error_message(
   gst_element_post_message(elem, gst_message_new_element(GST_OBJECT(elem), s));
 }
 
-/* Packed (bit-stream) monochrome formats cannot be exposed as raw GStreamer
- * video. Unpacked Mono10/Mono12 are passed through zero-copy as LSB-aligned
- * GRAY16_LE. */
-static bool gst_pylon_is_packed_mono(Pylon::EPixelType px_type) {
-  return px_type == Pylon::PixelType_Mono10p ||
-         px_type == Pylon::PixelType_Mono12p ||
-         px_type == Pylon::PixelType_Mono12packed;
-}
-
 gboolean GstPylonSession::UnpackPackedMono(const void* src, size_t src_size,
                                            Pylon::EPixelType px_type,
                                            uint32_t width, uint32_t height,
                                            size_t src_stride, GstBuffer** out,
                                            GError** err) {
-  const size_t packed_row_bytes =
-      (static_cast<size_t>(width) * Pylon::BitPerPixel(px_type) + 7) / 8;
-  const size_t padding_x =
-      src_stride > packed_row_bytes ? src_stride - packed_row_bytes : 0;
-  const gsize dst_size = static_cast<gsize>(width) * height * 2;
-
-  ScopedGstBuffer out_buf(gst_buffer_new_allocate(NULL, dst_size, NULL),
-                          gst_buffer_unref);
-  ScopedGstBufferMap map(out_buf.get(), GST_MAP_WRITE);
-  if (!map.IsMapped()) {
-    g_set_error(err, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NO_SPACE_LEFT,
-                "Failed to allocate or map output buffer for packed mono "
-                "frame");
-    return FALSE;
-  }
-
-  try {
-    mono_unpacker.OutputPixelFormat = Pylon::PixelType_Mono16;
-    mono_unpacker.OutputBitAlignment = Pylon::OutputBitAlignment_LsbAligned;
-    mono_unpacker.OutputPaddingX = 0;
-    mono_unpacker.Convert(map.Info().data, map.Info().size, src, src_size,
-                          px_type, width, height, padding_x,
-                          Pylon::ImageOrientation_TopDown);
-  } catch (const GenICam::GenericException& e) {
-    g_set_error(err, GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE,
-                "Failed to unpack packed mono frame: %s", e.GetDescription());
-    return FALSE;
-  }
-  map.Unmap();
-  *out = out_buf.release();
-  return TRUE;
+  return gst_pylon_unpack_packed_mono(mono_unpacker, &copy_pool,
+                                      &copy_pool_size, src, src_size, px_type,
+                                      width, height, src_stride, out, err);
 }
 
 gboolean GstPylonSession::CaptureCompressed(
     Pylon::CBaslerUniversalGrabResultPtr& grab_result,
     const Pylon::CompressionInfo_t& comp_info, GstBuffer** buf, GError** err) {
-  if (comp_info.compressionStatus != Pylon::CompressionStatus_Ok) {
-    g_set_error(err, GST_STREAM_ERROR, GST_STREAM_ERROR_DECODE,
-                "Camera failed to compress frame (CompressionStatus=%d); "
-                "increase BslImageCompressionRatio or use lossless mode",
-                static_cast<int>(comp_info.compressionStatus));
+  if (!gst_pylon_validate_compression_info(comp_info, err)) {
     return FALSE;
   }
 
@@ -272,13 +235,16 @@ gboolean GstPylonSession::CaptureCompressed(
       effective_stride = static_cast<gsize>(comp_info.width) * 2;
     } else {
       const gsize dst_size = comp_info.decompressedImageSize;
-      ScopedGstBuffer out_buf(gst_buffer_new_allocate(NULL, dst_size, NULL),
+      ScopedGstBuffer out_buf(gst_pylon_acquire_pooled_buffer(
+                                  &copy_pool, &copy_pool_size, dst_size, err),
                               gst_buffer_unref);
+      if (!out_buf) {
+        return FALSE;
+      }
       ScopedGstBufferMap map(out_buf.get(), GST_MAP_WRITE);
       if (!map.IsMapped()) {
         g_set_error(err, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NO_SPACE_LEFT,
-                    "Failed to allocate or map output buffer for decompressed "
-                    "frame");
+                    "Failed to map output buffer for decompressed frame");
         return FALSE;
       }
       size_t out_sz = map.Info().size;
@@ -355,13 +321,29 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
       return FALSE;
     }
 
-    if (pending_frame.grab->GrabSucceeded()) {
+    bool injected_failure = false;
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+    {
+      int cur = test_fail_next_grabs.load(std::memory_order_relaxed);
+      while (cur > 0 && !test_fail_next_grabs.compare_exchange_weak(
+                            cur, cur - 1, std::memory_order_relaxed)) {
+      }
+      if (cur > 0) {
+        injected_failure = true;
+      }
+    }
+#endif
+
+    if (!injected_failure && pending_frame.grab->GrabSucceeded()) {
       break;
     }
 
     std::string error_message =
-        std::string(pending_frame.grab->GetErrorDescription());
-    const uint32_t error_code = pending_frame.grab->GetErrorCode();
+        injected_failure
+            ? std::string("Injected test capture failure")
+            : std::string(pending_frame.grab->GetErrorDescription());
+    const uint32_t error_code =
+        injected_failure ? 0xE1000001u : pending_frame.grab->GetErrorCode();
     switch (capture_error) {
       case ENUM_KEEP:
         /* Deliver the buffer into pipeline even if pylon reports an error */
@@ -522,20 +504,24 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
 
     /* Pool starvation guard: when downstream holds nearly all pylon buffers,
      * copy this frame and hand the pylon buffer straight back. */
-    if (in_flight->load(std::memory_order_relaxed) >=
-        max_in_flight.load(std::memory_order_relaxed)) {
+    const int current_in_flight =
+        buffer_context
+            ? buffer_context->in_flight.load(std::memory_order_relaxed)
+            : 0;
+    if (current_in_flight >= max_in_flight.load(std::memory_order_relaxed)) {
       GST_WARNING_OBJECT(gstpylonsrc,
                          "Downstream holds %d pylon buffers (limit %d); "
                          "copying frame to avoid starving the camera",
-                         in_flight->load(), max_in_flight.load());
-      GstBuffer* copy = gst_buffer_new_allocate(NULL, buffer_size, NULL);
-      if (!copy ||
-          gst_buffer_fill(copy, 0, resolved.data, buffer_size) != buffer_size) {
-        if (copy) {
-          gst_buffer_unref(copy);
-        }
+                         current_in_flight, max_in_flight.load());
+      GstBuffer* copy = gst_pylon_acquire_pooled_buffer(
+          &copy_pool, &copy_pool_size, buffer_size, err);
+      if (!copy) {
+        return FALSE;
+      }
+      if (gst_buffer_fill(copy, 0, resolved.data, buffer_size) != buffer_size) {
+        gst_buffer_unref(copy);
         g_set_error(err, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NO_SPACE_LEFT,
-                    "Failed to allocate copy buffer for frame");
+                    "Failed to fill copy buffer for frame");
         return FALSE;
       }
       if (keep_failed_grab) {

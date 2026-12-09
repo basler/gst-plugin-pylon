@@ -47,6 +47,7 @@
 #include "gst/pylon/gstpylonobject.h"
 #include "gst/pylon/gstpylonratewrite.h"
 #include "gst/pylon/gstpylontlenumerate.h"
+#include "gstpyloncapturehelpers.h"
 #include "gstpylondisconnecthandler.h"
 #include "gstpylonframerate.h"
 #include "gstpylonimagehandler.h"
@@ -199,6 +200,7 @@ GstPylonSession::~GstPylonSession() {
     negotiated_caps = nullptr;
   }
   InvalidateCapsCache();
+  gst_pylon_release_buffer_pool(&copy_pool, &copy_pool_size);
 
   if (gcamera) {
     gst_object_unparent(GST_OBJECT(gcamera));
@@ -727,11 +729,13 @@ gboolean GstPylonSession::Start(GError** err) {
       }
     }
 
-    /* Keep two pylon buffers in reserve for the grab engine */
+    /* Keep buffers in reserve for the grab engine and the pending frame queue.
+     * With max_pending_frames=1 this leaves 2 buffers (1 active + 1 queued). */
     int limit = INT_MAX;
     if (camera->MaxNumBuffer.IsReadable()) {
+      const gint64 reserve = static_cast<gint64>(max_pending_frames) + 1;
       limit = static_cast<int>(
-          (std::max)(gint64{1}, camera->MaxNumBuffer.GetValue() - 2));
+          (std::max)(gint64{1}, camera->MaxNumBuffer.GetValue() - reserve));
     }
     max_in_flight.store(limit, std::memory_order_relaxed);
 
@@ -764,6 +768,8 @@ gboolean GstPylonSession::Stop(GError** err) {
                 e.GetDescription());
     return FALSE;
   }
+
+  gst_pylon_release_buffer_pool(&copy_pool, &copy_pool_size);
 
   return TRUE;
 }
@@ -1007,5 +1013,9 @@ void GstPylonSession::InvalidateCapsCache() {
 #ifdef GST_PYLON_ENABLE_TEST_HOOKS
 void GstPylonSession::TestTriggerDisconnect() {
   disconnect_handler.OnCameraDeviceRemoved(*camera);
+}
+
+void GstPylonSession::TestFailNextGrabs(int count) {
+  test_fail_next_grabs.store(count, std::memory_order_relaxed);
 }
 #endif

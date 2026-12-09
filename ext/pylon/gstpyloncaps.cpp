@@ -538,6 +538,8 @@ gboolean GstPylonSession::SetConfiguration(const GstCaps* conf, GError** err) {
     }
 #endif
 
+    buffer_context =
+        std::make_shared<GstPylonBufferContext>(runtime, buffer_factory);
     camera->SetBufferFactory(buffer_factory.get(), Pylon::Cleanup_None);
 
     if (negotiated_caps != conf) {
