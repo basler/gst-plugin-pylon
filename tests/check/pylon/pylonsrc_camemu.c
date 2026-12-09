@@ -17,7 +17,7 @@
 #define EMU_SERIAL_2 "0815-0001"
 
 static void require_camemu_devices(guint minimum) {
-  const gchar *env = g_getenv("PYLON_CAMEMU");
+  const gchar* env = g_getenv("PYLON_CAMEMU");
   guint64 count;
 
   fail_unless(env != NULL, "PYLON_CAMEMU must be set for camemu tests");
@@ -28,8 +28,8 @@ static void require_camemu_devices(guint minimum) {
       minimum, count);
 }
 
-static GstElement *make_pylonsrc_with_serial(const gchar *serial) {
-  GstElement *src;
+static GstElement* make_pylonsrc_with_serial(const gchar* serial) {
+  GstElement* src;
 
   src = gst_element_factory_make("pylonsrc", NULL);
   fail_if(src == NULL, "failed to create pylonsrc (is GST_PLUGIN_PATH set?)");
@@ -38,7 +38,7 @@ static GstElement *make_pylonsrc_with_serial(const gchar *serial) {
 }
 
 GST_START_TEST(test_pylonsrc_factory) {
-  GstElement *src;
+  GstElement* src;
 
   src = gst_element_factory_make("pylonsrc", NULL);
   fail_unless(src != NULL);
@@ -47,7 +47,7 @@ GST_START_TEST(test_pylonsrc_factory) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_null_state) {
-  GstElement *src;
+  GstElement* src;
   GstStateChangeReturn ret;
 
   src = make_pylonsrc_with_serial(EMU_SERIAL);
@@ -58,7 +58,7 @@ GST_START_TEST(test_pylonsrc_null_state) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_ready_state) {
-  GstElement *src;
+  GstElement* src;
   GstStateChangeReturn ret;
 
   require_camemu_devices(1);
@@ -71,8 +71,8 @@ GST_START_TEST(test_pylonsrc_ready_state) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_serial_property) {
-  GstElement *src;
-  gchar *serial = NULL;
+  GstElement* src;
+  gchar* serial = NULL;
 
   src = make_pylonsrc_with_serial(EMU_SERIAL);
   g_object_get(src, "device-serial-number", &serial, NULL);
@@ -84,7 +84,7 @@ GST_START_TEST(test_pylonsrc_serial_property) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_ambiguous_device_fails) {
-  GstElement *src;
+  GstElement* src;
   GstStateChangeReturn ret;
 
   require_camemu_devices(3);
@@ -104,12 +104,12 @@ GST_START_TEST(test_pylonsrc_ambiguous_device_fails) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylon_device_provider_probe_and_create) {
-  GstDeviceProvider *provider;
-  GList *devices;
-  GList *iter;
-  GstDevice *matched = NULL;
-  GstElement *elem;
-  gchar *serial = NULL;
+  GstDeviceProvider* provider;
+  GList* devices;
+  GList* iter;
+  GstDevice* matched = NULL;
+  GstElement* elem;
+  gchar* serial = NULL;
 
   require_camemu_devices(1);
 
@@ -120,10 +120,10 @@ GST_START_TEST(test_pylon_device_provider_probe_and_create) {
   fail_unless(devices != NULL, "expected at least one emulated Pylon device");
 
   for (iter = devices; iter != NULL; iter = iter->next) {
-    GstDevice *dev = GST_DEVICE(iter->data);
-    GstStructure *props = gst_device_get_properties(dev);
+    GstDevice* dev = GST_DEVICE(iter->data);
+    GstStructure* props = gst_device_get_properties(dev);
     if (props) {
-      const gchar *s = gst_structure_get_string(props, "device.serial");
+      const gchar* s = gst_structure_get_string(props, "device.serial");
       if (g_strcmp0(s, EMU_SERIAL) == 0) {
         matched = dev;
       }
@@ -146,8 +146,8 @@ GST_START_TEST(test_pylon_device_provider_probe_and_create) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylon_device_provider_skip_tl) {
-  GstDeviceProvider *provider;
-  GList *devices;
+  GstDeviceProvider* provider;
+  GList* devices;
 
   require_camemu_devices(1);
 
@@ -156,11 +156,11 @@ GST_START_TEST(test_pylon_device_provider_skip_tl) {
   fail_unless(provider != NULL);
 
   devices = gst_device_provider_get_devices(provider);
-  for (GList *iter = devices; iter != NULL; iter = iter->next) {
-    GstDevice *dev = GST_DEVICE(iter->data);
-    GstStructure *props = gst_device_get_properties(dev);
+  for (GList* iter = devices; iter != NULL; iter = iter->next) {
+    GstDevice* dev = GST_DEVICE(iter->data);
+    GstStructure* props = gst_device_get_properties(dev);
     if (props) {
-      const gchar *tl =
+      const gchar* tl =
           gst_structure_get_string(props, "pylon.transport-layer");
       fail_if(g_strcmp0(tl, "camemu") == 0,
               "camemu transport layer should have been skipped");
@@ -174,11 +174,11 @@ GST_START_TEST(test_pylon_device_provider_skip_tl) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_execute_command_and_grab_timeout) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *sink;
-  GstBus *bus;
-  GstMessage *msg;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* sink;
+  GstBus* bus;
+  GstMessage* msg;
   gboolean cmd_ok = FALSE;
 
   require_camemu_devices(1);
@@ -224,17 +224,17 @@ GST_END_TEST;
 GST_START_TEST(test_pylonsrc_trigger_nominal_caps) {
   const gint rates[] = {60, 0};
   for (guint i = 0; i < G_N_ELEMENTS(rates); ++i) {
-    gchar *description = g_strdup_printf(
+    gchar* description = g_strdup_printf(
         "pylonsrc name=src device-serial-number=" EMU_SERIAL
         " cam::TriggerMode-FrameStart=On cam::TriggerSource-FrameStart=Software"
         " cam::AcquisitionFrameRateEnable=false ! video/x-raw,format=GRAY8,"
         "width=640,height=480,framerate=%d/1 ! fakesink async=false",
         rates[i]);
-    GError *error = NULL;
-    GstElement *pipeline = gst_parse_launch(description, &error);
-    GstElement *src;
-    GstPad *pad;
-    GstCaps *caps = NULL;
+    GError* error = NULL;
+    GstElement* pipeline = gst_parse_launch(description, &error);
+    GstElement* src;
+    GstPad* pad;
+    GstCaps* caps = NULL;
     gboolean enabled = TRUE;
     gint numerator, denominator;
     gint64 deadline = g_get_monotonic_time() + 3 * G_TIME_SPAN_SECOND;
@@ -266,14 +266,14 @@ GST_START_TEST(test_pylonsrc_trigger_nominal_caps) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
-  GError *error = NULL;
-  gchar *dir = g_dir_make_tmp("gstpylon-fps-XXXXXX", &error);
-  gchar *path;
+  GError* error = NULL;
+  gchar* dir = g_dir_make_tmp("gstpylon-fps-XXXXXX", &error);
+  gchar* path;
   /* 0: unrelated settings. 1: Enable on, no rate (caps program rate).
    * 2: activated 25 fps vs mismatched caps (fail). 3: Viewer-style Enable
    * off + dormant rate (caps still win). 4: rate-only PFS activates and
    * conflicts with mismatched caps. */
-  const gchar *records[] = {
+  const gchar* records[] = {
       "# AcquisitionFrameRate in a comment is not a setting\nWidth\t640\n",
       "AcquisitionFrameRateEnable\t1\n",
       "AcquisitionFrameRateEnable\t1\nAcquisitionFrameRate\t25\n",
@@ -284,9 +284,9 @@ GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
   path = g_build_filename(dir, "settings.pfs", NULL);
   for (guint i = 0; i < G_N_ELEMENTS(records); i++) {
     GstElement *pipeline, *src;
-    GstBus *bus;
-    GstMessage *msg;
-    gchar *contents = g_strconcat("# {05D8C294-F295-4dfb-9D01-096BD04049F4}\n",
+    GstBus* bus;
+    GstMessage* msg;
+    gchar* contents = g_strconcat("# {05D8C294-F295-4dfb-9D01-096BD04049F4}\n",
                                   records[i], NULL);
     fail_unless(g_file_set_contents(path, contents, -1, &error));
     g_free(contents);
@@ -304,7 +304,7 @@ GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
                                      GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
     fail_unless(msg != NULL);
     if (i == 2 || i == 4) {
-      gchar *debug = NULL;
+      gchar* debug = NULL;
       fail_unless(GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR);
       gst_message_parse_error(msg, &error, &debug);
       fail_unless(
@@ -337,14 +337,14 @@ GST_START_TEST(test_pylonsrc_partial_pfs_framerate) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_caps_owned_ntsc_framerate) {
-  GError *error = NULL;
-  GstElement *pipeline = gst_parse_launch(
+  GError* error = NULL;
+  GstElement* pipeline = gst_parse_launch(
       "pylonsrc name=src device-serial-number=" EMU_SERIAL
       " num-buffers=2 ! video/x-raw,format=GRAY8,width=640,height=480,"
       "framerate=24000/1001 ! fakesink",
       &error);
-  GstBus *bus;
-  GstMessage *msg;
+  GstBus* bus;
+  GstMessage* msg;
   fail_unless(pipeline != NULL && error == NULL);
   gst_element_set_state(pipeline, GST_STATE_PLAYING);
   bus = gst_element_get_bus(pipeline);
@@ -360,8 +360,8 @@ GST_START_TEST(test_pylonsrc_caps_owned_ntsc_framerate) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_explicit_rate_enables_limiter) {
-  GstElement *src = make_pylonsrc_with_serial(EMU_SERIAL);
-  GstChildProxy *children = GST_CHILD_PROXY(src);
+  GstElement* src = make_pylonsrc_with_serial(EMU_SERIAL);
+  GstChildProxy* children = GST_CHILD_PROXY(src);
   gboolean enabled = TRUE;
   gdouble rate = 0;
   gst_child_proxy_set(children, "cam::AcquisitionFrameRateEnable", FALSE, NULL);
@@ -381,18 +381,18 @@ GST_START_TEST(test_pylonsrc_explicit_rate_enables_limiter) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_live_framerate_range) {
-  GError *error = NULL;
-  GstElement *pipeline = gst_parse_launch(
+  GError* error = NULL;
+  GstElement* pipeline = gst_parse_launch(
       "pylonsrc name=src device-serial-number=" EMU_SERIAL
       " cam::AcquisitionFrameRate=25 stream::MaxNumBuffer=12 ! "
       "video/x-raw,format=GRAY8,width=640,height=480,framerate=[10/1,60/1] ! "
       "fakesink",
       &error);
-  GstQuery *query;
+  GstQuery* query;
   GstClockTime latency;
   gint64 buffers = 0;
-  GstPad *pad;
-  GstElement *src;
+  GstPad* pad;
+  GstElement* src;
   fail_unless(pipeline && !error);
   src = gst_bin_get_by_name(GST_BIN(pipeline), "src");
   pad = gst_element_get_static_pad(src, "src");
@@ -409,7 +409,7 @@ GST_START_TEST(test_pylonsrc_live_framerate_range) {
       gst_child_proxy_set(GST_CHILD_PROXY(src), "cam::AcquisitionFrameRate",
                           50.0, NULL);
     do {
-      GstCaps *caps = gst_pad_get_current_caps(pad);
+      GstCaps* caps = gst_pad_get_current_caps(pad);
       if (caps) {
         gst_structure_get_fraction(gst_caps_get_structure(caps, 0), "framerate",
                                    &num, &den);
@@ -433,13 +433,13 @@ GST_START_TEST(test_pylonsrc_live_framerate_range) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_live_framerate_conflict) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *capsfilter;
-  GstElement *sink;
-  GstCaps *caps;
-  GstBus *bus;
-  GstMessage *msg;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* capsfilter;
+  GstElement* sink;
+  GstCaps* caps;
+  GstBus* bus;
+  GstMessage* msg;
 
   require_camemu_devices(1);
 
@@ -477,9 +477,9 @@ GST_START_TEST(test_pylonsrc_live_framerate_conflict) {
 GST_END_TEST;
 
 #ifdef GST_PYLON_ENABLE_TEST_HOOKS
-static guint query_runtime_use_count(GstElement *src) {
-  GstStructure *s = gst_structure_new_empty("pylonsrc-test-runtime-use-count");
-  GstQuery *q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
+static guint query_runtime_use_count(GstElement* src) {
+  GstStructure* s = gst_structure_new_empty("pylonsrc-test-runtime-use-count");
+  GstQuery* q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
   guint count = 9999;
   fail_unless(gst_element_query(src, q));
   fail_unless(
@@ -488,37 +488,37 @@ static guint query_runtime_use_count(GstElement *src) {
   return count;
 }
 
-static void query_trigger_disconnect(GstElement *src) {
-  GstStructure *s = gst_structure_new_empty("pylonsrc-test-trigger-disconnect");
-  GstQuery *q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
+static void query_trigger_disconnect(GstElement* src) {
+  GstStructure* s = gst_structure_new_empty("pylonsrc-test-trigger-disconnect");
+  GstQuery* q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
   fail_unless(gst_element_query(src, q));
   gst_query_unref(q);
 }
 
-static void query_set_fail_alloc_nth(GstElement *src, gint nth) {
-  GstStructure *s = gst_structure_new("pylonsrc-test-fail-alloc-nth", "nth",
+static void query_set_fail_alloc_nth(GstElement* src, gint nth) {
+  GstStructure* s = gst_structure_new("pylonsrc-test-fail-alloc-nth", "nth",
                                       G_TYPE_INT, nth, NULL);
-  GstQuery *q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
+  GstQuery* q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
   fail_unless(gst_element_query(src, q));
   gst_query_unref(q);
 }
 
-static void query_set_inject_std_exception(GstElement *src, gboolean enabled) {
-  GstStructure *s = gst_structure_new("pylonsrc-test-inject-std-exception",
+static void query_set_inject_std_exception(GstElement* src, gboolean enabled) {
+  GstStructure* s = gst_structure_new("pylonsrc-test-inject-std-exception",
                                       "enable", G_TYPE_BOOLEAN, enabled, NULL);
-  GstQuery *q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
+  GstQuery* q = gst_query_new_custom(GST_QUERY_CUSTOM, s);
   fail_unless(gst_element_query(src, q));
   gst_query_unref(q);
 }
 
 GST_START_TEST(test_pylonsrc_runtime_init_balance) {
-  GstElement *src;
+  GstElement* src;
 
   require_camemu_devices(2);
   src = make_pylonsrc_with_serial(EMU_SERIAL);
 
   for (int i = 0; i < 20; i++) {
-    const gchar *serial = (i % 2 == 0) ? EMU_SERIAL : EMU_SERIAL_2;
+    const gchar* serial = (i % 2 == 0) ? EMU_SERIAL : EMU_SERIAL_2;
     g_object_set(src, "device-serial-number", serial, NULL);
     fail_unless(gst_element_set_state(src, GST_STATE_READY) !=
                 GST_STATE_CHANGE_FAILURE);
@@ -532,10 +532,10 @@ GST_START_TEST(test_pylonsrc_runtime_init_balance) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_buffers_outlive_session) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *sink;
-  GstSample *samples[3] = {NULL, NULL, NULL};
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* sink;
+  GstSample* samples[3] = {NULL, NULL, NULL};
 
   require_camemu_devices(1);
 
@@ -565,7 +565,7 @@ GST_START_TEST(test_pylonsrc_buffers_outlive_session) {
               "expected runtime to remain alive while buffers are held");
 
   for (int i = 0; i < 3; i++) {
-    GstBuffer *buf = gst_sample_get_buffer(samples[i]);
+    GstBuffer* buf = gst_sample_get_buffer(samples[i]);
     GstMapInfo map;
     volatile guint8 sum;
     fail_unless(gst_buffer_map(buf, &map, GST_MAP_READ));
@@ -581,7 +581,7 @@ GST_START_TEST(test_pylonsrc_buffers_outlive_session) {
 
   /* Run a second cycle to confirm clean re-initialization. */
   {
-    GstSample *second = NULL;
+    GstSample* second = NULL;
     fail_unless(gst_element_set_state(pipeline, GST_STATE_PLAYING) !=
                 GST_STATE_CHANGE_FAILURE);
     g_signal_emit_by_name(sink, "pull-sample", &second);
@@ -597,11 +597,11 @@ GST_START_TEST(test_pylonsrc_buffers_outlive_session) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_disconnect_warning_not_error) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *sink;
-  GstBus *bus;
-  GstMessage *msg;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* sink;
+  GstBus* bus;
+  GstMessage* msg;
   gboolean saw_warning = FALSE;
   gboolean saw_reconnecting = FALSE;
   gboolean saw_reconnected = FALSE;
@@ -644,9 +644,9 @@ GST_START_TEST(test_pylonsrc_disconnect_warning_not_error) {
       } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_WARNING) {
         saw_warning = TRUE;
       } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ELEMENT) {
-        const GstStructure *ms = gst_message_get_structure(msg);
+        const GstStructure* ms = gst_message_get_structure(msg);
         if (ms && gst_structure_has_name(ms, "pylonsrc-reconnect")) {
-          const gchar *status = gst_structure_get_string(ms, "status");
+          const gchar* status = gst_structure_get_string(ms, "status");
           if (g_strcmp0(status, "reconnecting") == 0) {
             saw_reconnecting = TRUE;
           } else if (g_strcmp0(status, "reconnected") == 0) {
@@ -669,11 +669,11 @@ GST_START_TEST(test_pylonsrc_disconnect_warning_not_error) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_reconnect_fast_shutdown) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *sink;
-  GstBus *bus;
-  GstMessage *msg;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* sink;
+  GstBus* bus;
+  GstMessage* msg;
   gboolean saw_reconnecting = FALSE;
 
   require_camemu_devices(1);
@@ -699,7 +699,7 @@ GST_START_TEST(test_pylonsrc_reconnect_fast_shutdown) {
   {
     gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
     while (g_get_monotonic_time() < deadline && !saw_reconnecting) {
-      const GstStructure *ms;
+      const GstStructure* ms;
       msg = gst_bus_timed_pop_filtered(bus, 100 * GST_MSECOND,
                                        GST_MESSAGE_ELEMENT);
       if (!msg) {
@@ -707,7 +707,7 @@ GST_START_TEST(test_pylonsrc_reconnect_fast_shutdown) {
       }
       ms = gst_message_get_structure(msg);
       if (ms && gst_structure_has_name(ms, "pylonsrc-reconnect")) {
-        const gchar *status = gst_structure_get_string(ms, "status");
+        const gchar* status = gst_structure_get_string(ms, "status");
         if (g_strcmp0(status, "reconnecting") == 0) {
           saw_reconnecting = TRUE;
         }
@@ -735,11 +735,11 @@ GST_START_TEST(test_pylonsrc_reconnect_fast_shutdown) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_std_exception_in_property) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *sink;
-  GstBus *bus;
-  GstMessage *msg;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* sink;
+  GstBus* bus;
+  GstMessage* msg;
 
   require_camemu_devices(1);
 
@@ -771,11 +771,11 @@ GST_START_TEST(test_pylonsrc_std_exception_in_property) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_factory_alloc_failure) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *sink;
-  GstBus *bus;
-  GstMessage *msg;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* sink;
+  GstBus* bus;
+  GstMessage* msg;
 
   require_camemu_devices(1);
 
@@ -806,12 +806,12 @@ GST_END_TEST;
 #endif /* GST_PYLON_ENABLE_TEST_HOOKS */
 
 GST_START_TEST(test_pylonsrc_queued_frame_arrival_timestamps) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *capsfilter;
-  GstElement *sink;
-  GstCaps *caps;
-  GstSample *sample = NULL;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* capsfilter;
+  GstElement* sink;
+  GstCaps* caps;
+  GstSample* sample = NULL;
   GstClockTime pts[4];
 
   require_camemu_devices(1);
@@ -844,7 +844,7 @@ GST_START_TEST(test_pylonsrc_queued_frame_arrival_timestamps) {
   g_usleep(180000);
 
   for (int i = 0; i < 4; i++) {
-    GstBuffer *buf;
+    GstBuffer* buf;
     sample = NULL;
     g_signal_emit_by_name(sink, "pull-sample", &sample);
     fail_unless(sample != NULL);
@@ -872,12 +872,12 @@ GST_START_TEST(test_pylonsrc_queued_frame_arrival_timestamps) {
 GST_END_TEST;
 
 GST_START_TEST(test_pylonsrc_caps_query_no_side_effects) {
-  GstElement *pipeline;
-  GstElement *src;
-  GstElement *capsfilter;
-  GstElement *sink;
-  GstCaps *caps;
-  GstPad *srcpad;
+  GstElement* pipeline;
+  GstElement* src;
+  GstElement* capsfilter;
+  GstElement* sink;
+  GstCaps* caps;
+  GstPad* srcpad;
   gint64 offset_x = -1;
 
   require_camemu_devices(1);
@@ -907,7 +907,7 @@ GST_START_TEST(test_pylonsrc_caps_query_no_side_effects) {
   fail_unless(srcpad != NULL);
 
   for (int i = 0; i < 20; i++) {
-    GstCaps *qcaps = gst_pad_query_caps(srcpad, NULL);
+    GstCaps* qcaps = gst_pad_query_caps(srcpad, NULL);
     fail_unless(qcaps != NULL && !gst_caps_is_empty(qcaps));
     gst_caps_unref(qcaps);
   }
@@ -917,9 +917,9 @@ GST_START_TEST(test_pylonsrc_caps_query_no_side_effects) {
   fail_unless_equals_int64(offset_x, 16);
 
   for (int i = 0; i < 3; i++) {
-    GstSample *sample = NULL;
-    GstBuffer *buf;
-    GstPylonMeta *meta;
+    GstSample* sample = NULL;
+    GstBuffer* buf;
+    GstPylonMeta* meta;
     g_signal_emit_by_name(sink, "pull-sample", &sample);
     fail_unless(sample != NULL);
     buf = gst_sample_get_buffer(sample);
@@ -938,9 +938,9 @@ GST_END_TEST;
  * Mono10/12 must pass through raw (LSB aligned, no rescale), packed formats
  * must be unpacked to the same 16-bit layout. Skips if the emulator does not
  * offer the format. */
-static void check_gray16_mono_format(const gchar *pfnc, guint max_value) {
+static void check_gray16_mono_format(const gchar* pfnc, guint max_value) {
   GstElement *pipeline, *src, *capsfilter, *sink;
-  GstCaps *caps;
+  GstCaps* caps;
   GstStateChangeReturn ret;
   guint16 peak = 0;
   gchar *pfs_contents, *pfs_path;
@@ -988,10 +988,10 @@ static void check_gray16_mono_format(const gchar *pfnc, guint max_value) {
   }
 
   for (int i = 0; i < 3; i++) {
-    GstSample *sample = NULL;
-    GstBuffer *buf;
+    GstSample* sample = NULL;
+    GstBuffer* buf;
     GstMapInfo map;
-    GstPylonMeta *meta;
+    GstPylonMeta* meta;
 
     g_signal_emit_by_name(sink, "pull-sample", &sample);
     fail_unless(sample != NULL);
@@ -999,7 +999,7 @@ static void check_gray16_mono_format(const gchar *pfnc, guint max_value) {
     fail_unless(gst_buffer_map(buf, &map, GST_MAP_READ));
     fail_unless_equals_int(map.size, 640 * 480 * 2);
     for (gsize k = 0; k < map.size / 2; k++) {
-      guint16 v = ((const guint16 *)map.data)[k];
+      guint16 v = ((const guint16*)map.data)[k];
       if (v > peak) {
         peak = v;
       }
@@ -1049,8 +1049,8 @@ GST_END_TEST;
  * buffers. */
 GST_START_TEST(test_pylonsrc_pool_starvation_copy_fallback) {
   GstElement *pipeline, *src, *capsfilter, *sink;
-  GstCaps *caps;
-  GstSample *held[12] = {NULL};
+  GstCaps* caps;
+  GstSample* held[12] = {NULL};
 
   require_camemu_devices(1);
 
@@ -1086,9 +1086,293 @@ GST_START_TEST(test_pylonsrc_pool_starvation_copy_fallback) {
 }
 GST_END_TEST;
 
-static Suite *pylonsrc_camemu_suite(void) {
-  Suite *s = suite_create("pylonsrc_camemu");
-  TCase *tc = tcase_create("general");
+/* Verify true zero-copy buffer pool recycling: mapped memory addresses across
+ * 20 sequential frames must stay within the pylon stream grabber's
+ * MaxNumBuffer pool. */
+GST_START_TEST(test_pylonsrc_zero_copy_pointer_recycling) {
+  GstElement *pipeline, *src, *capsfilter, *sink;
+  GstCaps* caps;
+  guint8* seen[6] = {NULL};
+  guint unique_count = 0;
+  guint i;
+
+  require_camemu_devices(1);
+
+  pipeline = gst_pipeline_new("zerocopy-ptr-pipe");
+  src = make_pylonsrc_with_serial(EMU_SERIAL);
+  capsfilter = gst_element_factory_make("capsfilter", NULL);
+  sink = gst_element_factory_make("appsink", NULL);
+  fail_unless(pipeline && src && capsfilter && sink);
+
+  gst_child_proxy_set(GST_CHILD_PROXY(src), "stream::MaxNumBuffer", (gint64)6,
+                      NULL);
+  g_object_set(sink, "sync", FALSE, "max-buffers", 2, NULL);
+  caps = gst_caps_from_string(
+      "video/x-raw,format=GRAY8,width=320,height=240,framerate=60/1");
+  g_object_set(capsfilter, "caps", caps, NULL);
+  gst_caps_unref(caps);
+
+  gst_bin_add_many(GST_BIN(pipeline), src, capsfilter, sink, NULL);
+  fail_unless(gst_element_link_many(src, capsfilter, sink, NULL));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_PLAYING) !=
+              GST_STATE_CHANGE_FAILURE);
+
+  for (i = 0; i < 20; i++) {
+    GstSample* sample = NULL;
+    GstBuffer* buf;
+    GstMapInfo map;
+    gboolean found = FALSE;
+    guint j;
+
+    g_signal_emit_by_name(sink, "try-pull-sample", 3 * GST_SECOND, &sample);
+    fail_unless(sample != NULL, "timed out pulling frame %u", i);
+    buf = gst_sample_get_buffer(sample);
+    fail_unless(gst_buffer_map(buf, &map, GST_MAP_READ));
+    for (j = 0; j < unique_count; j++) {
+      if (seen[j] == map.data) {
+        found = TRUE;
+        break;
+      }
+    }
+    if (!found) {
+      fail_unless(unique_count < G_N_ELEMENTS(seen),
+                  "zero-copy expected <= 6 unique pylon buffer addresses");
+      seen[unique_count++] = map.data;
+    }
+    gst_buffer_unmap(buf, &map);
+    gst_sample_unref(sample);
+  }
+  fail_unless(unique_count >= 1 && unique_count <= 6);
+
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_object_unref(pipeline);
+}
+GST_END_TEST;
+
+/* Queued capture (max-pending-frames > 1) must account for queued buffers in
+ * the pool-starvation threshold so downstream pinning cannot starve the camera.
+ */
+GST_START_TEST(test_pylonsrc_pending_frames_starvation_guard) {
+  GstElement *pipeline, *src, *capsfilter, *sink;
+  GstCaps* caps;
+  GstSample* held[10] = {NULL};
+  guint i;
+
+  require_camemu_devices(1);
+
+  pipeline = gst_pipeline_new("pending-starvation-pipe");
+  src = make_pylonsrc_with_serial(EMU_SERIAL);
+  capsfilter = gst_element_factory_make("capsfilter", NULL);
+  sink = gst_element_factory_make("appsink", NULL);
+  fail_unless(pipeline && src && capsfilter && sink);
+
+  g_object_set(src, "max-pending-frames", (guint)3, NULL);
+  gst_child_proxy_set(GST_CHILD_PROXY(src), "stream::MaxNumBuffer", (gint64)6,
+                      NULL);
+  g_object_set(sink, "sync", FALSE, "max-buffers", 32, NULL);
+  caps = gst_caps_from_string(
+      "video/x-raw,format=GRAY8,width=320,height=240,framerate=30/1");
+  g_object_set(capsfilter, "caps", caps, NULL);
+  gst_caps_unref(caps);
+
+  gst_bin_add_many(GST_BIN(pipeline), src, capsfilter, sink, NULL);
+  fail_unless(gst_element_link_many(src, capsfilter, sink, NULL));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_PLAYING) !=
+              GST_STATE_CHANGE_FAILURE);
+
+  for (i = 0; i < G_N_ELEMENTS(held); i++) {
+    g_signal_emit_by_name(sink, "try-pull-sample", 3 * GST_SECOND, &held[i]);
+    fail_unless(held[i] != NULL,
+                "camera starved with max-pending-frames=3 after %u held frames",
+                i);
+  }
+
+  for (i = 0; i < G_N_ELEMENTS(held); i++) {
+    gst_sample_unref(held[i]);
+  }
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_object_unref(pipeline);
+}
+GST_END_TEST;
+
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+static gboolean inject_fail_next_grabs(GstElement* src, gint count) {
+  GstStructure* st = gst_structure_new("pylonsrc-test-fail-next-grabs", "count",
+                                       G_TYPE_INT, count, NULL);
+  GstQuery* q = gst_query_new_custom(GST_QUERY_CUSTOM, st);
+  gboolean ok = gst_element_query(src, q);
+  gst_query_unref(q);
+  return ok;
+}
+
+GST_START_TEST(test_pylonsrc_capture_error_keep_and_skip) {
+  GstElement *pipeline, *src, *capsfilter, *sink;
+  GstCaps* caps;
+  GstBus* bus;
+  GstSample* sample = NULL;
+  GstBuffer* buf;
+  GstMessage* msg;
+  gboolean saw_kept = FALSE;
+  gboolean saw_skipped = FALSE;
+
+  require_camemu_devices(1);
+
+  /* 1. capture-error=keep delivers corrupted buffer + element bus message */
+  pipeline = gst_pipeline_new("cap-err-keep-pipe");
+  src = make_pylonsrc_with_serial(EMU_SERIAL);
+  capsfilter = gst_element_factory_make("capsfilter", NULL);
+  sink = gst_element_factory_make("appsink", NULL);
+  fail_unless(pipeline && src && capsfilter && sink);
+
+  g_object_set(src, "capture-error", 0 /* keep */, NULL);
+  g_object_set(sink, "sync", FALSE, "max-buffers", 4, NULL);
+  caps = gst_caps_from_string(
+      "video/x-raw,format=GRAY8,width=320,height=240,framerate=30/1");
+  g_object_set(capsfilter, "caps", caps, NULL);
+  gst_caps_unref(caps);
+
+  gst_bin_add_many(GST_BIN(pipeline), src, capsfilter, sink, NULL);
+  fail_unless(gst_element_link_many(src, capsfilter, sink, NULL));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_READY) !=
+              GST_STATE_CHANGE_FAILURE);
+  fail_unless(inject_fail_next_grabs(src, 1));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_PLAYING) !=
+              GST_STATE_CHANGE_FAILURE);
+
+  g_signal_emit_by_name(sink, "try-pull-sample", 3 * GST_SECOND, &sample);
+  fail_unless(sample != NULL);
+  buf = gst_sample_get_buffer(sample);
+  fail_unless(GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_CORRUPTED),
+              "expected CORRUPTED flag on capture-error=keep");
+  gst_sample_unref(sample);
+
+  bus = gst_element_get_bus(pipeline);
+  while ((msg = gst_bus_timed_pop_filtered(bus, 200 * GST_MSECOND,
+                                           GST_MESSAGE_ELEMENT)) != NULL) {
+    const GstStructure* s = gst_message_get_structure(msg);
+    if (s && gst_structure_has_name(s, "pylonsrc-capture-error")) {
+      const gchar* action = gst_structure_get_string(s, "action");
+      if (g_strcmp0(action, "kept") == 0) {
+        saw_kept = TRUE;
+      }
+    }
+    gst_message_unref(msg);
+  }
+  fail_unless(saw_kept, "expected pylonsrc-capture-error (action=kept) msg");
+  gst_object_unref(bus);
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_object_unref(pipeline);
+
+  /* 2. capture-error=skip skips failed frames and delivers clean buffer */
+  pipeline = gst_pipeline_new("cap-err-skip-pipe");
+  src = make_pylonsrc_with_serial(EMU_SERIAL);
+  capsfilter = gst_element_factory_make("capsfilter", NULL);
+  sink = gst_element_factory_make("appsink", NULL);
+  fail_unless(pipeline && src && capsfilter && sink);
+
+  g_object_set(src, "capture-error", 1 /* skip */, NULL);
+  g_object_set(sink, "sync", FALSE, "max-buffers", 4, NULL);
+  caps = gst_caps_from_string(
+      "video/x-raw,format=GRAY8,width=320,height=240,framerate=30/1");
+  g_object_set(capsfilter, "caps", caps, NULL);
+  gst_caps_unref(caps);
+
+  gst_bin_add_many(GST_BIN(pipeline), src, capsfilter, sink, NULL);
+  fail_unless(gst_element_link_many(src, capsfilter, sink, NULL));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_READY) !=
+              GST_STATE_CHANGE_FAILURE);
+  fail_unless(inject_fail_next_grabs(src, 2));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_PLAYING) !=
+              GST_STATE_CHANGE_FAILURE);
+
+  sample = NULL;
+  g_signal_emit_by_name(sink, "try-pull-sample", 3 * GST_SECOND, &sample);
+  fail_unless(sample != NULL);
+  buf = gst_sample_get_buffer(sample);
+  fail_if(GST_BUFFER_FLAG_IS_SET(buf, GST_BUFFER_FLAG_CORRUPTED),
+          "expected clean buffer after capture-error=skip recovery");
+  gst_sample_unref(sample);
+
+  bus = gst_element_get_bus(pipeline);
+  while ((msg = gst_bus_timed_pop_filtered(bus, 200 * GST_MSECOND,
+                                           GST_MESSAGE_ELEMENT)) != NULL) {
+    const GstStructure* s = gst_message_get_structure(msg);
+    if (s && gst_structure_has_name(s, "pylonsrc-capture-error")) {
+      const gchar* action = gst_structure_get_string(s, "action");
+      if (g_strcmp0(action, "skipped") == 0) {
+        saw_skipped = TRUE;
+      }
+    }
+    gst_message_unref(msg);
+  }
+  fail_unless(saw_skipped,
+              "expected pylonsrc-capture-error (action=skipped) msg");
+  gst_object_unref(bus);
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_object_unref(pipeline);
+}
+GST_END_TEST;
+
+GST_START_TEST(test_pylonsrc_capture_error_abort) {
+  GstElement *pipeline, *src, *capsfilter, *sink;
+  GstCaps* caps;
+  GstBus* bus;
+  GstMessage* msg;
+  gboolean saw_aborted = FALSE;
+  gboolean saw_error = FALSE;
+
+  require_camemu_devices(1);
+
+  pipeline = gst_pipeline_new("cap-err-abort-pipe");
+  src = make_pylonsrc_with_serial(EMU_SERIAL);
+  capsfilter = gst_element_factory_make("capsfilter", NULL);
+  sink = gst_element_factory_make("fakesink", NULL);
+  fail_unless(pipeline && src && capsfilter && sink);
+
+  g_object_set(src, "capture-error", 2 /* abort */, NULL);
+  caps = gst_caps_from_string(
+      "video/x-raw,format=GRAY8,width=320,height=240,framerate=30/1");
+  g_object_set(capsfilter, "caps", caps, NULL);
+  gst_caps_unref(caps);
+
+  gst_bin_add_many(GST_BIN(pipeline), src, capsfilter, sink, NULL);
+  fail_unless(gst_element_link_many(src, capsfilter, sink, NULL));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_READY) !=
+              GST_STATE_CHANGE_FAILURE);
+  fail_unless(inject_fail_next_grabs(src, 1));
+  fail_unless(gst_element_set_state(pipeline, GST_STATE_PLAYING) !=
+              GST_STATE_CHANGE_FAILURE);
+
+  bus = gst_element_get_bus(pipeline);
+  while ((msg = gst_bus_timed_pop_filtered(
+              bus, 3 * GST_SECOND, GST_MESSAGE_ERROR | GST_MESSAGE_ELEMENT)) !=
+         NULL) {
+    if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ELEMENT) {
+      const GstStructure* s = gst_message_get_structure(msg);
+      if (s && gst_structure_has_name(s, "pylonsrc-capture-error") &&
+          g_strcmp0(gst_structure_get_string(s, "action"), "aborted") == 0) {
+        saw_aborted = TRUE;
+      }
+    } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+      saw_error = TRUE;
+      gst_message_unref(msg);
+      break;
+    }
+    gst_message_unref(msg);
+  }
+  fail_unless(saw_aborted, "expected pylonsrc-capture-error (action=aborted)");
+  fail_unless(saw_error, "expected GST_MESSAGE_ERROR on capture-error=abort");
+
+  gst_object_unref(bus);
+  gst_element_set_state(pipeline, GST_STATE_NULL);
+  gst_object_unref(pipeline);
+}
+GST_END_TEST;
+#endif /* GST_PYLON_ENABLE_TEST_HOOKS */
+
+static Suite* pylonsrc_camemu_suite(void) {
+  Suite* s = suite_create("pylonsrc_camemu");
+  TCase* tc = tcase_create("general");
 
   suite_add_tcase(s, tc);
   tcase_add_test(tc, test_pylonsrc_factory);
@@ -1108,6 +1392,8 @@ static Suite *pylonsrc_camemu_suite(void) {
   tcase_add_test(tc, test_pylonsrc_queued_frame_arrival_timestamps);
   tcase_add_test(tc, test_pylonsrc_caps_query_no_side_effects);
   tcase_add_test(tc, test_pylonsrc_pool_starvation_copy_fallback);
+  tcase_add_test(tc, test_pylonsrc_zero_copy_pointer_recycling);
+  tcase_add_test(tc, test_pylonsrc_pending_frames_starvation_guard);
   tcase_add_test(tc, test_pylonsrc_mono12_raw_zero_copy);
   tcase_add_test(tc, test_pylonsrc_mono10_raw_zero_copy);
   tcase_add_test(tc, test_pylonsrc_mono12p_unpacked);
@@ -1120,6 +1406,8 @@ static Suite *pylonsrc_camemu_suite(void) {
   tcase_add_test(tc, test_pylonsrc_reconnect_fast_shutdown);
   tcase_add_test(tc, test_pylonsrc_std_exception_in_property);
   tcase_add_test(tc, test_pylonsrc_factory_alloc_failure);
+  tcase_add_test(tc, test_pylonsrc_capture_error_keep_and_skip);
+  tcase_add_test(tc, test_pylonsrc_capture_error_abort);
 #endif
 
   return s;

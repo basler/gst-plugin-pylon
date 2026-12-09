@@ -141,7 +141,7 @@ gendc_test = executable(
     include_directories('../../gst-libs'),
   ],
   build_rpath: pylon_rpath,
-  dependencies: [gst_dep, pylon_dep],
+  dependencies: [gst_dep, gstpylon_dep, pylon_dep],
   cpp_args: ['-DHAVE_CONFIG_H=1'],
 )
 gendc_env = unit_env
@@ -163,3 +163,19 @@ nodemap_test = executable(
   cpp_args: ['-DHAVE_CONFIG_H=1'],
 )
 test('generic_nodemap', nodemap_test, timeout: 30, env: unit_env)
+
+# Camera-free unit tests for packed mono unpack, padded repack, buffer pool,
+# and Compression Beyond status validation
+capture_test = executable(
+  'generic_capture',
+  'generic/capture.cpp',
+  '../../ext/pylon/gstpyloncapturehelpers.cpp',
+  include_directories: [
+    configinc,
+    include_directories('../../gst-libs', '../../ext/pylon'),
+  ],
+  build_rpath: pylon_rpath,
+  dependencies: [gst_dep, gstvideo_dep, gstpylon_dep, pylon_dep],
+  cpp_args: ['-DHAVE_CONFIG_H=1'],
+)
+test('generic_capture', capture_test, timeout: 30, env: unit_env)
