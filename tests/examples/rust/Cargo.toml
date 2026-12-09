@@ -1,0 +1,9 @@
+[package]
+name = "gst-plugin-pylon-examples"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gstreamer = "0.23"
+gstreamer-app = "0.23"

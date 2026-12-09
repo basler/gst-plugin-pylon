@@ -13,7 +13,7 @@ You are welcome to post any questions or issues on [GitHub](https://github.com/b
 
 [![CI](https://github.com/basler/gst-plugin-pylon/actions/workflows/ci.yml/badge.svg)](https://github.com/basler/gst-plugin-pylon/actions/workflows/ci.yml)
 
-The next chapters describe how to [install](#downloads-for-debian-and-ubuntu), [use](#getting-started) and [build](#building) the *pylonsrc* plugin.
+The next chapters describe how to [install](#downloads-for-debian-and-ubuntu), [use](#getting-started), [program with](#programming-examples) and [build](#building) the *pylonsrc* plugin.
 
 # Getting started
 
@@ -516,6 +516,76 @@ gst-launch-1.0 pylonsrc cam::ChunkModeActive=True cam::ChunkEnable-LineStatusAll
         ! tee name=t \
         t. ! queue ! pylongpiosnapshot_py trigger-source=4 rising-edge=true ! videoconvert ! pngenc ! multifilesink location=image%05d.png async=false\
         t. ! queue ! videoconvert  ! autovideosink
+```
+
+# Programming Examples
+
+Complete runnable examples for **Python**, **C**, and **Rust** live under
+[`tests/examples/`](tests/examples/). Every example works out of the box with
+Basler's camera emulator (`PYLON_CAMEMU=1`) and accepts a physical camera
+serial number.
+
+| Language | Scenario | File |
+|----------|----------|------|
+| Python | Switch Auto ↔ Manual gain & exposure and reconfigure live while `PLAYING` | [`tests/examples/python/reconfigure_exposure_gain.py`](tests/examples/python/reconfigure_exposure_gain.py) |
+| Python | Pull raw frames via `appsink` and monitor `pylonsrc-capture-error` / `pylonsrc-reconnect` bus messages | [`tests/examples/python/appsink_frames.py`](tests/examples/python/appsink_frames.py) |
+| Python | Software-triggered capture using `execute-command` + `appsink` | [`tests/examples/python/software_trigger.py`](tests/examples/python/software_trigger.py) |
+| Python | Read `GstPylonMeta` and chunk data from a pad probe (`pygstpylon`) | [`tests/examples/python/howto_access_meta.py`](tests/examples/python/howto_access_meta.py) |
+| Python | GPIO chunk edge-triggered snapshot plugin | [`tests/examples/python/snapshot_gpio.py`](tests/examples/python/snapshot_gpio.py) |
+| C | Switch Auto ↔ Manual gain & exposure and reconfigure live while `PLAYING` | [`tests/examples/pylon/reconfigure_exposure_gain.c`](tests/examples/pylon/reconfigure_exposure_gain.c) |
+| C | Software-triggered capture using `execute-command` + `appsink` | [`tests/examples/pylon/software_trigger.c`](tests/examples/pylon/software_trigger.c) |
+| C | Toggle camera properties periodically with text overlay | [`tests/examples/pylon/pylonsrc.c`](tests/examples/pylon/pylonsrc.c) |
+| C | Inspect all dynamically registered `cam::` and `stream::` properties | [`tests/examples/pylon/list_properties.c`](tests/examples/pylon/list_properties.c) |
+| C | Decode `GstPylonMeta` and chunk metadata in a pad probe | [`tests/examples/pylon/show_meta.c`](tests/examples/pylon/show_meta.c) |
+| Rust | Switch Auto ↔ Manual gain & exposure and reconfigure live (`gstreamer-rs`) | [`tests/examples/rust/src/bin/reconfigure_exposure_gain.rs`](tests/examples/rust/src/bin/reconfigure_exposure_gain.rs) |
+| Rust | Pull frames via `appsink`, invoke `execute-command`, and handle bus events | [`tests/examples/rust/src/bin/appsink_and_bus.rs`](tests/examples/rust/src/bin/appsink_and_bus.rs) |
+
+### Switching from Auto Gain / Exposure to Manual
+
+On Basler cameras, manual `Gain` / `ExposureTime` writes are rejected or
+overwritten while `GainAuto` / `ExposureAuto` is `Continuous` or `Once`. Always
+switch the `*Auto` enum to `"Off"` **before** setting manual values on the
+`cam` child proxy (note: older Gen1 / CamEmu devices may expose `GainRaw` or
+`ExposureTimeAbs` instead of `Gain` / `ExposureTime`):
+
+**Python (PyGObject)**
+```python
+cam = pylonsrc.get_child_by_name("cam")
+cam.set_property("GainAuto", "Off")          # disable auto gain first
+cam.set_property("ExposureAuto", "Off")      # disable auto exposure first
+cam.set_property("Gain", 6.0)
+cam.set_property("ExposureTime", 5000.0)
+```
+
+**C (`GstChildProxy`)**
+```c
+GObject *cam = gst_child_proxy_get_child_by_name(GST_CHILD_PROXY(pylonsrc), "cam");
+/* Resolve "Off" via GEnumClass (see reconfigure_exposure_gain.c) */
+set_enum_by_name(cam, "GainAuto", "Off");
+set_enum_by_name(cam, "ExposureAuto", "Off");
+g_object_set(cam, "Gain", 6.0, "ExposureTime", 5000.0, NULL);
+g_object_unref(cam);
+```
+
+**Rust (`gstreamer-rs`)**
+```rust
+let cam = pylonsrc
+    .dynamic_cast_ref::<gst::ChildProxy>()
+    .unwrap()
+    .child_by_name("cam")
+    .unwrap();
+cam.set_property_from_str("GainAuto", "Off");
+cam.set_property_from_str("ExposureAuto", "Off");
+cam.set_property("Gain", 6.0_f64);
+cam.set_property("ExposureTime", 5000.0_f64);
+```
+
+Run the Rust examples from [`tests/examples/rust/`](tests/examples/rust/):
+
+```bash
+cd tests/examples/rust
+cargo run --bin reconfigure_exposure_gain              # CamEmu
+cargo run --bin reconfigure_exposure_gain -- <serial>  # Physical camera
 ```
 
 # Downloads for Debian and Ubuntu
