@@ -206,7 +206,7 @@ static gchar* gst_child_inspector_flags_to_string(GParamFlags flags) {
     guint32 bit_flag = 0;
 
     /* Filter the desired bit */
-    bit_flag = bit_flags & (1 << i);
+    bit_flag = bit_flags & (1u << i);
     serial_flag =
         gst_child_inspector_flag_to_string(static_cast<GParamFlags>(bit_flag));
 
@@ -216,7 +216,9 @@ static gchar* gst_child_inspector_flags_to_string(GParamFlags flags) {
       if (!serial_flags) {
         serial_flags = g_strdup(serial_flag);
       } else {
-        serial_flags = g_strdup_printf("%s, %s", serial_flag, serial_flags);
+        gchar* tmp = g_strdup_printf("%s, %s", serial_flag, serial_flags);
+        g_free(serial_flags);
+        serial_flags = tmp;
       }
     }
   }

@@ -43,10 +43,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -69,6 +71,39 @@ class GstPylonTypeAction : public GstPylonActions {
  private:
   P param_;
   V value_;
+};
+
+class ActionResetGuard {
+ public:
+  explicit ActionResetGuard(
+      std::vector<std::unique_ptr<GstPylonActions>> reset_list)
+      : reset_list_(std::move(reset_list)) {}
+
+  ActionResetGuard(const ActionResetGuard&) = delete;
+  ActionResetGuard& operator=(const ActionResetGuard&) = delete;
+
+  ~ActionResetGuard() noexcept {
+    for (const auto& action : reset_list_) {
+      if (!action) {
+        continue;
+      }
+      try {
+        action->set_value();
+      } catch (const GenICam::GenericException& e) {
+        GST_DEBUG("Failed to restore feature value after limit probe: %s",
+                  e.GetDescription());
+      } catch (const std::exception& e) {
+        GST_WARNING("Failed to restore feature value after limit probe: %s",
+                    e.what());
+      } catch (...) {
+        GST_WARNING(
+            "Failed to restore feature value after limit probe: unknown error");
+      }
+    }
+  }
+
+ private:
+  std::vector<std::unique_ptr<GstPylonActions>> reset_list_;
 };
 
 class TimeLogger {
@@ -96,22 +131,44 @@ class TimeLogger {
   std::vector<std::string> info_list_;
 };
 
-GenApi::INode* find_limit_node(GenApi::INode* node,
-                               const GenICam::gcstring& limit) {
+GenApi::INode* find_limit_node_impl(
+    GenApi::INode* node, const GenICam::gcstring& limit,
+    std::unordered_set<GenApi::INode*>& visited) {
+  if (!node || !visited.insert(node).second) {
+    return nullptr;
+  }
+
+  GenApi::INodeMap* node_map = node->GetNodeMap();
+  if (!node_map) {
+    return nullptr;
+  }
+
   GenApi::INode* limit_node = nullptr;
   GenICam::gcstring value;
   GenICam::gcstring attribute;
 
-  g_return_val_if_fail(node, nullptr);
-
   if (node->GetProperty(limit, value, attribute)) {
-    limit_node = node->GetNodeMap()->GetNode(value);
+    limit_node = node_map->GetNode(value);
   } else if (node->GetProperty("pValue", value, attribute)) {
-    limit_node = find_limit_node(node->GetNodeMap()->GetNode(value), limit);
+    GenApi::INode* next_node = node_map->GetNode(value);
+    if (next_node) {
+      limit_node = find_limit_node_impl(next_node, limit, visited);
+    }
   } else if (node->GetProperty("pValueDefault", value, attribute)) {
-    limit_node = find_limit_node(node->GetNodeMap()->GetNode(value), limit);
+    GenApi::INode* next_node = node_map->GetNode(value);
+    if (next_node) {
+      limit_node = find_limit_node_impl(next_node, limit, visited);
+    }
   }
   return limit_node;
+}
+
+GenApi::INode* find_limit_node(GenApi::INode* node,
+                               const GenICam::gcstring& limit) {
+  g_return_val_if_fail(node, nullptr);
+
+  std::unordered_set<GenApi::INode*> visited;
+  return find_limit_node_impl(node, limit, visited);
 }
 
 std::string find_node_category(GenApi::INode* node) {
@@ -135,9 +192,12 @@ std::string find_node_category(GenApi::INode* node) {
   return category;
 }
 
-std::vector<GenApi::INode*> find_parent_features(GenApi::INode* node) {
-  std::vector<GenApi::INode*> parent_features;
-  g_return_val_if_fail(node, parent_features);
+void find_parent_features_impl(GenApi::INode* node,
+                               std::unordered_set<GenApi::INode*>& visited,
+                               std::vector<GenApi::INode*>& parent_features) {
+  if (!node || !visited.insert(node).second) {
+    return;
+  }
 
   if (node->IsFeature()) {
     parent_features.push_back(node);
@@ -145,11 +205,21 @@ std::vector<GenApi::INode*> find_parent_features(GenApi::INode* node) {
     GenApi::NodeList_t parents;
     node->GetParents(parents);
     for (const auto& parent : parents) {
-      auto grandparents = find_parent_features(parent);
-      parent_features.insert(parent_features.end(), grandparents.begin(),
-                             grandparents.end());
+      if (parent) {
+        find_parent_features_impl(parent, visited, parent_features);
+      }
     }
   }
+}
+
+std::vector<GenApi::INode*> find_parent_features(GenApi::INode* node) {
+  std::vector<GenApi::INode*> parent_features;
+  if (!node) {
+    return parent_features;
+  }
+
+  std::unordered_set<GenApi::INode*> visited;
+  find_parent_features_impl(node, visited, parent_features);
   return parent_features;
 }
 
@@ -275,7 +345,6 @@ T check_for_feature_invalidators(
       !limit_node->GetProperty("pInvalidator", value, attribute)) {
     limit_under_all_settings = query_feature_limit<P, T>(node, limit);
   } else {
-    limit_node->GetProperty("pInvalidator", value, attribute);
     add_all_property_values(node, std::string(value), invalidators);
   }
 
@@ -451,7 +520,8 @@ void find_limits(GenApi::INode* node, T& minimum_under_all_settings,
     tl.add_info(inv_node->GetName().c_str());
   }
 
-  auto reset_list = create_reset_value_actions(available_parent_inv);
+  ActionResetGuard reset_guard(
+      create_reset_value_actions(available_parent_inv));
   auto actions_list = create_set_value_actions(available_parent_inv);
 
   std::vector<std::vector<GstPylonActions*>> raw_actions_list;
@@ -499,14 +569,6 @@ void find_limits(GenApi::INode* node, T& minimum_under_all_settings,
   } else {
     minimum_under_all_settings = query_feature_limit<P, T>(node, "min");
     maximum_under_all_settings = query_feature_limit<P, T>(node, "max");
-  }
-
-  for (const auto& action : reset_list) {
-    try {
-      action->set_value();
-    } catch (const Pylon::GenericException&) {
-      continue;
-    }
   }
 }
 

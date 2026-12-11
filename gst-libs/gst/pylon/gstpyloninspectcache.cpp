@@ -34,35 +34,20 @@
 #  include "config.h"
 #endif
 
+#include "gstpyloncacheutil.h"
 #include "gstpylondebug.h"
 #include "gstpyloninspectcache.h"
 
-#include <errno.h>
 #include <glib/gfileutils.h>
-#include <glib/gstdio.h>
-#include <gst/pylon/gstpylonincludes.h>
-
-#include <cstring>
 
 static constexpr const char* GST_PYLON_INTROSPECTION_CACHE_MAGIC =
     "gstpylon-introspection-cache-v1\n";
 static constexpr const char* GST_PYLON_INTROSPECTION_CACHE_LENGTH =
     "content-length=";
 
-static std::string gst_pylon_inspect_cache_filepath(
-    const std::string& schema_key) {
-  gchar* filename_hash =
-      g_compute_checksum_for_string(G_CHECKSUM_SHA256, schema_key.c_str(),
-                                    static_cast<gssize>(schema_key.size()));
-  std::string dirpath = std::string(g_get_user_cache_dir()) + "/" + "gstpylon";
-  g_mkdir_with_parents(dirpath.c_str(), 0700);
-  std::string filepath = dirpath + "/" + filename_hash + ".introspection";
-  g_free(filename_hash);
-  return filepath;
-}
-
 gchar* GstPylonInspectCache::Get(const std::string& schema_key) {
-  std::string filepath = gst_pylon_inspect_cache_filepath(schema_key);
+  std::string filepath =
+      gst_pylon_cache_build_filepath(schema_key, ".introspection");
   if (!g_file_test(filepath.c_str(), G_FILE_TEST_EXISTS)) {
     return NULL;
   }
@@ -124,29 +109,17 @@ void GstPylonInspectCache::Set(const std::string& schema_key,
     return;
   }
 
-  std::string filepath = gst_pylon_inspect_cache_filepath(schema_key);
+  std::string filepath =
+      gst_pylon_cache_build_filepath(schema_key, ".introspection");
   const std::string serialized =
       std::string(GST_PYLON_INTROSPECTION_CACHE_MAGIC) +
       GST_PYLON_INTROSPECTION_CACHE_LENGTH + std::to_string(content.size()) +
       "\n\n" + content;
-  gchar* tmp_path = g_strdup_printf("%s.tmp.%u", filepath.c_str(),
-                                    static_cast<guint>(g_random_int()));
-  GError* err = NULL;
-  if (!g_file_set_contents(tmp_path, serialized.c_str(),
-                           static_cast<gssize>(serialized.size()), &err)) {
+  std::string err_msg;
+  if (!gst_pylon_cache_write_atomic(filepath, serialized.data(),
+                                    static_cast<gssize>(serialized.size()),
+                                    &err_msg, &serialized)) {
     GST_WARNING("Could not write introspection cache to %s: %s",
-                filepath.c_str(), err ? err->message : "unknown error");
-    if (err) {
-      g_error_free(err);
-    }
-    g_unlink(tmp_path);
-  } else {
-    (void)g_chmod(tmp_path, 0600);
-    if (g_rename(tmp_path, filepath.c_str()) != 0) {
-      GST_WARNING("Could not rename introspection cache into %s: %s",
-                  filepath.c_str(), strerror(errno));
-      g_unlink(tmp_path);
-    }
+                filepath.c_str(), err_msg.c_str());
   }
-  g_free(tmp_path);
 }

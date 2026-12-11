@@ -90,8 +90,9 @@ static void gst_pylon_append_properties(
   if (NULL == *device_properties) {
     *device_properties = g_strdup(properties);
   } else {
-    *device_properties =
-        g_strconcat(*device_properties, "\n", properties, NULL);
+    gchar* tmp = g_strconcat(*device_properties, "\n", properties, NULL);
+    g_free(*device_properties);
+    *device_properties = tmp;
   }
 
   g_free(device_name);
