@@ -38,6 +38,7 @@
 
 class GstPylonBufferFactory : public Pylon::IBufferFactory {
  public:
+  virtual ~GstPylonBufferFactory() = default;
   virtual void SetConfig(const GstCaps *caps) = 0;
 };
 

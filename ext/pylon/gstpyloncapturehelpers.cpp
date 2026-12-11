@@ -33,60 +33,14 @@
 #  include "config.h"
 #endif
 
+#include "gst/pylon/gstpylonglibraii.h"
 #include "gst/pylon/gstpylonmeta.h"
 #include "gstpyloncapturehelpers.h"
 
 #include <algorithm>
-#include <climits>
 #include <cstring>
-#include <memory>
 
-namespace {
-
-using ScopedGstBuffer = std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)>;
-
-class ScopedGstBufferMap {
- public:
-  ScopedGstBufferMap(GstBuffer* buf, GstMapFlags flags)
-      : buf_(buf),
-        mapped_(buf != nullptr && gst_buffer_map(buf, &info_, flags)) {}
-
-  ~ScopedGstBufferMap() { Unmap(); }
-
-  ScopedGstBufferMap(const ScopedGstBufferMap&) = delete;
-  ScopedGstBufferMap& operator=(const ScopedGstBufferMap&) = delete;
-
-  bool IsMapped() const { return mapped_; }
-  GstMapInfo& Info() { return info_; }
-
-  void Unmap() {
-    if (mapped_) {
-      gst_buffer_unmap(buf_, &info_);
-      mapped_ = false;
-    }
-  }
-
- private:
-  GstBuffer* buf_ = nullptr;
-  GstMapInfo info_{};
-  bool mapped_ = false;
-};
-
-}  // namespace
-
-void gst_pylon_release_buffer_pool(GstBufferPool** pool, gsize* pool_size) {
-  if (pool && *pool) {
-    gst_buffer_pool_set_active(*pool, FALSE);
-    gst_object_unref(*pool);
-    *pool = nullptr;
-  }
-  if (pool_size) {
-    *pool_size = 0;
-  }
-}
-
-GstBuffer* gst_pylon_acquire_pooled_buffer(GstBufferPool** pool,
-                                           gsize* pool_size, gsize size,
+GstBuffer* gst_pylon_acquire_pooled_buffer(DynamicBufferPool& pool, gsize size,
                                            GError** err) {
   if (size == 0) {
     g_set_error(err, GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_NO_SPACE_LEFT,
@@ -95,28 +49,11 @@ GstBuffer* gst_pylon_acquire_pooled_buffer(GstBufferPool** pool,
   }
 
   GstBuffer* buf = nullptr;
-  if (pool && pool_size && size <= static_cast<gsize>(UINT_MAX)) {
-    if (*pool == nullptr || *pool_size != size) {
-      gst_pylon_release_buffer_pool(pool, pool_size);
-      GstBufferPool* new_pool = gst_buffer_pool_new();
-      if (new_pool) {
-        GstStructure* cfg = gst_buffer_pool_get_config(new_pool);
-        gst_buffer_pool_config_set_params(cfg, nullptr,
-                                          static_cast<guint>(size), 0, 0);
-        if (gst_buffer_pool_set_config(new_pool, cfg) &&
-            gst_buffer_pool_set_active(new_pool, TRUE)) {
-          *pool = new_pool;
-          *pool_size = size;
-        } else {
-          gst_object_unref(new_pool);
-        }
-      }
-    }
-    if (*pool) {
-      GstFlowReturn flow = gst_buffer_pool_acquire_buffer(*pool, &buf, nullptr);
-      if (flow != GST_FLOW_OK) {
-        buf = nullptr;
-      }
+  if (GstBufferPool* active_pool = pool.Ensure(size)) {
+    GstFlowReturn flow =
+        gst_buffer_pool_acquire_buffer(active_pool, &buf, nullptr);
+    if (flow != GST_FLOW_OK) {
+      buf = nullptr;
     }
   }
 
@@ -144,8 +81,8 @@ gboolean gst_pylon_validate_compression_info(
 }
 
 gboolean gst_pylon_unpack_packed_mono(Pylon::CImageFormatConverter& unpacker,
-                                      GstBufferPool** pool, gsize* pool_size,
-                                      const void* src, size_t src_size,
+                                      DynamicBufferPool& pool, const void* src,
+                                      size_t src_size,
                                       Pylon::EPixelType px_type, uint32_t width,
                                       uint32_t height, size_t src_stride,
                                       GstBuffer** out, GError** err) {
@@ -163,9 +100,7 @@ gboolean gst_pylon_unpack_packed_mono(Pylon::CImageFormatConverter& unpacker,
       src_stride > packed_row_bytes ? src_stride - packed_row_bytes : 0;
   const gsize dst_size = static_cast<gsize>(width) * height * 2;
 
-  ScopedGstBuffer out_buf(
-      gst_pylon_acquire_pooled_buffer(pool, pool_size, dst_size, err),
-      gst_buffer_unref);
+  UniqueGstBuffer out_buf(gst_pylon_acquire_pooled_buffer(pool, dst_size, err));
   if (!out_buf) {
     return FALSE;
   }
@@ -195,8 +130,8 @@ gboolean gst_pylon_unpack_packed_mono(Pylon::CImageFormatConverter& unpacker,
 
 GstBuffer* gst_pylon_repack_padded_buffer(const GstVideoInfo* vi,
                                           gboolean downstream_video_meta,
-                                          GstBufferPool** pool,
-                                          gsize* pool_size, GstBuffer* buf) {
+                                          DynamicBufferPool& pool,
+                                          GstBuffer* buf) {
   if (!vi || !buf) {
     return buf;
   }
@@ -219,39 +154,38 @@ GstBuffer* gst_pylon_repack_padded_buffer(const GstVideoInfo* vi,
   }
   const gsize row = std::min<gsize>(tight, meta->stride);
   GError* alloc_err = nullptr;
-  GstBuffer* out = gst_pylon_acquire_pooled_buffer(pool, pool_size,
-                                                   tight * height, &alloc_err);
+  UniqueGstBuffer out(
+      gst_pylon_acquire_pooled_buffer(pool, tight * height, &alloc_err));
   if (!out) {
     g_clear_error(&alloc_err);
     return buf;
   }
 
-  GstMapInfo in_map, out_map;
-  if (!gst_buffer_map(buf, &in_map, GST_MAP_READ)) {
-    gst_buffer_unref(out);
+  ScopedGstBufferMap in_map(buf, GST_MAP_READ);
+  if (!in_map.IsMapped() ||
+      in_map.Info().size < meta->stride * (height - 1) + row) {
     return buf;
   }
-  if (in_map.size < meta->stride * (height - 1) + row ||
-      !gst_buffer_map(out, &out_map, GST_MAP_WRITE)) {
-    gst_buffer_unmap(buf, &in_map);
-    gst_buffer_unref(out);
+  ScopedGstBufferMap out_map(out.get(), GST_MAP_WRITE);
+  if (!out_map.IsMapped()) {
     return buf;
   }
 
   for (guint y = 0; y < height; ++y) {
-    std::memcpy(out_map.data + y * tight, in_map.data + y * meta->stride, row);
+    std::memcpy(out_map.Info().data + y * tight,
+                in_map.Info().data + y * meta->stride, row);
   }
-  gst_buffer_unmap(out, &out_map);
-  gst_buffer_unmap(buf, &in_map);
+  out_map.Unmap();
+  in_map.Unmap();
 
-  gst_buffer_copy_into(out, buf,
+  gst_buffer_copy_into(out.get(), buf,
                        static_cast<GstBufferCopyFlags>(GST_BUFFER_COPY_FLAGS |
                                                        GST_BUFFER_COPY_META),
                        0, -1);
-  GstPylonMeta* new_meta = gst_buffer_get_pylon_meta(out);
+  GstPylonMeta* new_meta = gst_buffer_get_pylon_meta(out.get());
   if (new_meta) {
     new_meta->stride = tight;
   }
   gst_buffer_unref(buf);
-  return out;
+  return out.release();
 }

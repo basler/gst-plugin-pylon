@@ -49,13 +49,16 @@
 #endif
 
 #include "gst/pylon/gstpylondebug.h"
+#include "gst/pylon/gstpylonglibraii.h"
 #include "gst/pylon/gstpylonmeta.h"
 #include "gst/pylon/gstpylonobject.h"
 #include "gstpyloncapturehelpers.h"
 #include "gstpyloninspect.h"
+#include "gstpylonpolicy.h"
 #include "gstpylonruntime.h"
 #include "gstpylonsession.h"
 #include "gstpylonsrc.h"
+#include "gstpylontypes.h"
 #ifdef GST_PYLON_ENABLE_TEST_HOOKS
 #  include "gstpylonsysmembufferfactory.h"
 #endif
@@ -65,28 +68,36 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <new>
+#include <string>
+#include <type_traits>
+
+struct PylonSrcImpl {
+  std::unique_ptr<GstPylonSession> session;
+  DeviceSelector device;
+  SessionConfig config;
+  DynamicBufferPool repack_pool;
+
+  PylonSrcImpl() noexcept = default;
+};
+
+static_assert(std::is_nothrow_default_constructible_v<PylonSrcImpl>,
+              "PylonSrcImpl must be nothrow default constructible for "
+              "placement-new in gst_pylon_src_init");
 
 struct _GstPylonSrc {
   GstPushSrc base_pylonsrc;
   GMutex session_lock;
-  std::unique_ptr<GstPylonSession> session;
+  alignas(PylonSrcImpl) unsigned char impl_storage[sizeof(PylonSrcImpl)];
   gint rate_changed;
   GstClockTime duration;
   GstVideoInfo video_info;
   /* Downstream advertised GstVideoMeta support in the allocation query. If it
    * did not, padded frames are repacked to the tight stride. */
   gboolean downstream_video_meta;
-  GstBufferPool* repack_pool;
-  gsize repack_pool_size;
 
-  gchar* device_user_name;
-  gchar* device_serial_number;
-  gint device_index;
-  gchar* user_set;
-  gchar* pfs_location;
-  gboolean enable_correction;
   GstPylonCaptureErrorEnum capture_error;
   guint max_pending_frames;
   guint grab_timeout;
@@ -100,6 +111,56 @@ struct _GstPylonSrc {
   gint test_fail_next_grabs;
 #endif
 };
+
+static inline PylonSrcImpl& gst_pylon_src_impl(GstPylonSrc* self) noexcept {
+  return *std::launder(reinterpret_cast<PylonSrcImpl*>(self->impl_storage));
+}
+
+/* Lock-safe C++ -> GStreamer exception boundary.
+ * MUST wrap outside ScopedGMutexLock so session_lock is always released before
+ * any GST_ELEMENT_ERROR is posted to the bus. */
+template <typename Fallback, typename Fn>
+static auto TranslateExceptions(GstPylonSrc* self, const char* action_msg,
+                                Fallback fallback,
+                                Fn&& fn) noexcept -> decltype(fn()) {
+  try {
+    return fn();
+  } catch (const GenICam::GenericException& e) {
+    if (action_msg) {
+      GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("%s", action_msg),
+                        ("%s", e.GetDescription()));
+    } else {
+      GST_ERROR_OBJECT(self, "Unexpected Pylon exception: %s",
+                       e.GetDescription());
+    }
+    return fallback;
+  } catch (const std::exception& e) {
+    if (action_msg) {
+      GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("%s", action_msg),
+                        ("%s", e.what()));
+    } else {
+      GST_ERROR_OBJECT(self, "Unexpected std::exception: %s", e.what());
+    }
+    return fallback;
+  } catch (...) {
+    if (action_msg) {
+      GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("%s", action_msg),
+                        ("Unknown C++ exception"));
+    } else {
+      GST_ERROR_OBJECT(self, "Unexpected unknown C++ exception");
+    }
+    return fallback;
+  }
+}
+
+template <typename Fn>
+static void TranslateExceptionsVoid(GstPylonSrc* self, const char* action_msg,
+                                    Fn&& fn) noexcept {
+  TranslateExceptions(self, action_msg, 0, [&]() -> int {
+    fn();
+    return 0;
+  });
+}
 
 /* prototypes */
 
@@ -124,7 +185,7 @@ static gboolean gst_pylon_src_query(GstBaseSrc* src, GstQuery* query);
 static void gst_pylon_src_add_metadata(GstPylonSrc* self, GstBuffer* buf,
                                        GstClockTime arrival_clock_time);
 static GstFlowReturn gst_pylon_src_create(GstPushSrc* src, GstBuffer** buf);
-static gboolean gst_pylon_src_start_locked(GstPylonSrc* self);
+static gboolean gst_pylon_src_start_locked(GstPylonSrc* self, GError** error);
 static gboolean gst_pylon_src_teardown_session(GstPylonSrc* self,
                                                GError** error);
 static gboolean gst_pylon_src_create_session(GstPylonSrc* self, GError** error);
@@ -238,16 +299,6 @@ static GType gst_pylon_nvsurface_layout_enum_get_type(void) {
 #  define NVMM_GST_VIDEO_CAPS_PRIORITY
 #endif
 
-#if GST_CHECK_VERSION(1, 24, 0)
-#  define GST_PYLON_SRC_BAYER_FORMATS \
-    "rggb, bggr, gbrg, grbg, " \
-    "rggb10le, bggr10le, gbrg10le, grbg10le, " \
-    "rggb12le, bggr12le, gbrg12le, grbg12le, " \
-    "rggb16le, bggr16le, gbrg16le, grbg16le"
-#else
-#  define GST_PYLON_SRC_BAYER_FORMATS "rggb, bggr, gbrg, grbg"
-#endif
-
 static GstStaticCaps pylon_reference_timestamp_caps =
     GST_STATIC_CAPS("timestamp/x-pylon");
 
@@ -264,7 +315,7 @@ static GstStaticPadTemplate gst_pylon_src_src_template =
 
             /* --- 3. Bayer Caps (System Memory) --- */
             "video/x-bayer, "
-            "format = (string) { " GST_PYLON_SRC_BAYER_FORMATS " }, "
+            "format = (string) { " GST_PYLON_BAYER_FORMATS " }, "
             "width = " GST_VIDEO_SIZE_RANGE ", "
             "height = " GST_VIDEO_SIZE_RANGE ", "
             "framerate = " GST_VIDEO_FPS_RANGE
@@ -523,14 +574,10 @@ static void gst_pylon_src_init(GstPylonSrc* self) {
   GstBaseSrc* base = GST_BASE_SRC(self);
 
   g_mutex_init(&self->session_lock);
-  new (&self->session) std::unique_ptr<GstPylonSession>();
+  auto* impl = new (self->impl_storage) PylonSrcImpl();
+  impl->device.index = PROP_DEVICE_INDEX_DEFAULT;
+  impl->config.enable_correction = PROP_ENABLE_CORRECTION_DEFAULT != FALSE;
   self->duration = GST_CLOCK_TIME_NONE;
-  self->device_user_name = PROP_DEVICE_USER_NAME_DEFAULT;
-  self->device_serial_number = PROP_DEVICE_SERIAL_NUMBER_DEFAULT;
-  self->device_index = PROP_DEVICE_INDEX_DEFAULT;
-  self->user_set = PROP_USER_SET_DEFAULT;
-  self->pfs_location = PROP_PFS_LOCATION_DEFAULT;
-  self->enable_correction = PROP_ENABLE_CORRECTION_DEFAULT;
   self->capture_error = PROP_CAPTURE_ERROR_DEFAULT;
   self->max_pending_frames = PROP_MAX_PENDING_FRAMES_DEFAULT;
   self->grab_timeout = PROP_GRAB_TIMEOUT_DEFAULT;
@@ -548,175 +595,195 @@ static void gst_pylon_src_init(GstPylonSrc* self) {
 static void gst_pylon_src_set_property(GObject* object, guint property_id,
                                        const GValue* value, GParamSpec* pspec) {
   GstPylonSrc* self = GST_PYLON_SRC(object);
-  gboolean enable_correction = FALSE;
-  guint grab_timeout = 0;
-  gboolean auto_reconnect = FALSE;
-#ifdef NVMM_ENABLED
-  GstPylonNvsurfaceLayoutEnum nvsurface_layout = PROP_NVSURFACE_LAYOUT_DEFAULT;
-  guint gpu_id = PROP_GPU_ID_DEFAULT;
-#endif
 
   GST_LOG_OBJECT(self, "set_property");
 
-  GST_OBJECT_LOCK(self);
-
-  switch (property_id) {
-    case PROP_DEVICE_USER_NAME:
-      g_free(self->device_user_name);
-      self->device_user_name = g_value_dup_string(value);
-      break;
-    case PROP_DEVICE_SERIAL_NUMBER:
-      g_free(self->device_serial_number);
-      self->device_serial_number = g_value_dup_string(value);
-      break;
-    case PROP_DEVICE_INDEX:
-      self->device_index = g_value_get_int(value);
-      break;
-    case PROP_USER_SET:
-      g_free(self->user_set);
-      self->user_set = g_value_dup_string(value);
-      break;
-    case PROP_PFS_LOCATION:
-      g_free(self->pfs_location);
-      self->pfs_location = g_value_dup_string(value);
-      break;
-    case PROP_ENABLE_CORRECTION:
-      self->enable_correction = g_value_get_boolean(value);
-      enable_correction = self->enable_correction;
-      break;
-    case PROP_CAPTURE_ERROR:
-      self->capture_error =
-          static_cast<GstPylonCaptureErrorEnum>(g_value_get_enum(value));
-      break;
-    case PROP_MAX_PENDING_FRAMES:
-      self->max_pending_frames = g_value_get_uint(value);
-      break;
-    case PROP_GRAB_TIMEOUT:
-      self->grab_timeout = g_value_get_uint(value);
-      grab_timeout = self->grab_timeout;
-      break;
-    case PROP_AUTO_RECONNECT:
-      self->auto_reconnect = g_value_get_boolean(value);
-      auto_reconnect = self->auto_reconnect;
-      break;
+  TranslateExceptionsVoid(self, nullptr, [&]() {
+    gboolean enable_correction = FALSE;
+    guint grab_timeout = 0;
+    gboolean auto_reconnect = FALSE;
 #ifdef NVMM_ENABLED
-    case PROP_NVSURFACE_LAYOUT:
-      self->nvsurface_layout =
-          static_cast<GstPylonNvsurfaceLayoutEnum>(g_value_get_enum(value));
-      nvsurface_layout = self->nvsurface_layout;
-      break;
-    case PROP_GPU_ID:
-      self->gpu_id = g_value_get_uint(value);
-      gpu_id = self->gpu_id;
-      break;
+    GstPylonNvsurfaceLayoutEnum nvsurface_layout =
+        PROP_NVSURFACE_LAYOUT_DEFAULT;
+    guint gpu_id = PROP_GPU_ID_DEFAULT;
 #endif
-    default:
-      G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
-      break;
-  }
 
-  GST_OBJECT_UNLOCK(self);
+    {
+      ScopedGstObjectLock obj_lock(self);
+      auto& impl = gst_pylon_src_impl(self);
 
-  /* Propagate live session settings under session_lock (never nested inside
-   * GST_OBJECT_LOCK to preserve lock ordering). */
-  if (property_id == PROP_ENABLE_CORRECTION ||
-      property_id == PROP_GRAB_TIMEOUT || property_id == PROP_AUTO_RECONNECT
-#ifdef NVMM_ENABLED
-      || property_id == PROP_NVSURFACE_LAYOUT || property_id == PROP_GPU_ID
-#endif
-  ) {
-    g_mutex_lock(&self->session_lock);
-    if (self->session) {
       switch (property_id) {
+        case PROP_DEVICE_USER_NAME: {
+          const gchar* s = g_value_get_string(value);
+          impl.device.user_name = s ? s : "";
+          break;
+        }
+        case PROP_DEVICE_SERIAL_NUMBER: {
+          const gchar* s = g_value_get_string(value);
+          impl.device.serial_number = s ? s : "";
+          break;
+        }
+        case PROP_DEVICE_INDEX:
+          impl.device.index = g_value_get_int(value);
+          break;
+        case PROP_USER_SET: {
+          const gchar* s = g_value_get_string(value);
+          impl.config.user_set = s ? s : "";
+          break;
+        }
+        case PROP_PFS_LOCATION: {
+          const gchar* s = g_value_get_string(value);
+          impl.config.pfs_location = s ? s : "";
+          break;
+        }
         case PROP_ENABLE_CORRECTION:
-          self->session->SetEnableCorrection(enable_correction);
+          enable_correction = g_value_get_boolean(value);
+          impl.config.enable_correction = enable_correction != FALSE;
+          break;
+        case PROP_CAPTURE_ERROR:
+          self->capture_error =
+              static_cast<GstPylonCaptureErrorEnum>(g_value_get_enum(value));
+          break;
+        case PROP_MAX_PENDING_FRAMES:
+          self->max_pending_frames = g_value_get_uint(value);
           break;
         case PROP_GRAB_TIMEOUT:
-          self->session->SetGrabTimeout(grab_timeout);
+          self->grab_timeout = g_value_get_uint(value);
+          grab_timeout = self->grab_timeout;
           break;
         case PROP_AUTO_RECONNECT:
-          self->session->SetAutoReconnect(auto_reconnect);
+          self->auto_reconnect = g_value_get_boolean(value);
+          auto_reconnect = self->auto_reconnect;
           break;
 #ifdef NVMM_ENABLED
         case PROP_NVSURFACE_LAYOUT:
-          self->session->SetNvsurfaceLayout(nvsurface_layout);
+          self->nvsurface_layout =
+              static_cast<GstPylonNvsurfaceLayoutEnum>(g_value_get_enum(value));
+          nvsurface_layout = self->nvsurface_layout;
           break;
         case PROP_GPU_ID:
-          self->session->SetGpuId(gpu_id);
+          self->gpu_id = g_value_get_uint(value);
+          gpu_id = self->gpu_id;
           break;
 #endif
         default:
+          G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
           break;
       }
     }
-    g_mutex_unlock(&self->session_lock);
-  }
+
+    /* Propagate live session settings under session_lock (never nested inside
+     * GST_OBJECT_LOCK to preserve lock ordering). */
+    if (property_id == PROP_ENABLE_CORRECTION ||
+        property_id == PROP_GRAB_TIMEOUT || property_id == PROP_AUTO_RECONNECT
+#ifdef NVMM_ENABLED
+        || property_id == PROP_NVSURFACE_LAYOUT || property_id == PROP_GPU_ID
+#endif
+    ) {
+      ScopedGMutexLock lock(self->session_lock);
+      auto& impl = gst_pylon_src_impl(self);
+      if (impl.session) {
+        switch (property_id) {
+          case PROP_ENABLE_CORRECTION:
+            impl.session->SetEnableCorrection(enable_correction);
+            break;
+          case PROP_GRAB_TIMEOUT:
+            impl.session->SetGrabTimeout(grab_timeout);
+            break;
+          case PROP_AUTO_RECONNECT:
+            impl.session->SetAutoReconnect(auto_reconnect);
+            break;
+#ifdef NVMM_ENABLED
+          case PROP_NVSURFACE_LAYOUT:
+            impl.session->SetNvsurfaceLayout(nvsurface_layout);
+            break;
+          case PROP_GPU_ID:
+            impl.session->SetGpuId(gpu_id);
+            break;
+#endif
+          default:
+            break;
+        }
+      }
+    }
+  });
 }
 
 static void gst_pylon_src_get_property(GObject* object, guint property_id,
                                        GValue* value, GParamSpec* pspec) {
   GstPylonSrc* self = GST_PYLON_SRC(object);
-  GObject* child = NULL;
 
   GST_LOG_OBJECT(self, "get_property");
 
-  if (property_id == PROP_CAM || property_id == PROP_STREAM) {
-    g_mutex_lock(&self->session_lock);
-    child = gst_pylon_src_ref_child(self, property_id);
-    g_mutex_unlock(&self->session_lock);
-    if (child) {
-      g_value_take_object(value, child);
+  TranslateExceptionsVoid(self, nullptr, [&]() {
+    if (property_id == PROP_CAM || property_id == PROP_STREAM) {
+      GObject* child = nullptr;
+      {
+        ScopedGMutexLock lock(self->session_lock);
+        child = gst_pylon_src_ref_child(self, property_id);
+      }
+      if (child) {
+        g_value_take_object(value, child);
+      }
+      return;
     }
-    return;
-  }
 
-  GST_OBJECT_LOCK(self);
+    ScopedGstObjectLock obj_lock(self);
+    auto& impl = gst_pylon_src_impl(self);
 
-  switch (property_id) {
-    case PROP_DEVICE_USER_NAME:
-      g_value_set_string(value, self->device_user_name);
-      break;
-    case PROP_DEVICE_SERIAL_NUMBER:
-      g_value_set_string(value, self->device_serial_number);
-      break;
-    case PROP_DEVICE_INDEX:
-      g_value_set_int(value, self->device_index);
-      break;
-    case PROP_USER_SET:
-      g_value_set_string(value, self->user_set);
-      break;
-    case PROP_PFS_LOCATION:
-      g_value_set_string(value, self->pfs_location);
-      break;
-    case PROP_ENABLE_CORRECTION:
-      g_value_set_boolean(value, self->enable_correction);
-      break;
-    case PROP_CAPTURE_ERROR:
-      g_value_set_enum(value, self->capture_error);
-      break;
-    case PROP_MAX_PENDING_FRAMES:
-      g_value_set_uint(value, self->max_pending_frames);
-      break;
-    case PROP_GRAB_TIMEOUT:
-      g_value_set_uint(value, self->grab_timeout);
-      break;
-    case PROP_AUTO_RECONNECT:
-      g_value_set_boolean(value, self->auto_reconnect);
-      break;
+    switch (property_id) {
+      case PROP_DEVICE_USER_NAME:
+        g_value_set_string(value, impl.device.user_name.empty()
+                                      ? nullptr
+                                      : impl.device.user_name.c_str());
+        break;
+      case PROP_DEVICE_SERIAL_NUMBER:
+        g_value_set_string(value, impl.device.serial_number.empty()
+                                      ? nullptr
+                                      : impl.device.serial_number.c_str());
+        break;
+      case PROP_DEVICE_INDEX:
+        g_value_set_int(value, impl.device.index);
+        break;
+      case PROP_USER_SET:
+        g_value_set_string(value, impl.config.user_set.empty()
+                                      ? nullptr
+                                      : impl.config.user_set.c_str());
+        break;
+      case PROP_PFS_LOCATION:
+        g_value_set_string(value, impl.config.pfs_location.empty()
+                                      ? nullptr
+                                      : impl.config.pfs_location.c_str());
+        break;
+      case PROP_ENABLE_CORRECTION:
+        g_value_set_boolean(value,
+                            impl.config.enable_correction ? TRUE : FALSE);
+        break;
+      case PROP_CAPTURE_ERROR:
+        g_value_set_enum(value, self->capture_error);
+        break;
+      case PROP_MAX_PENDING_FRAMES:
+        g_value_set_uint(value, self->max_pending_frames);
+        break;
+      case PROP_GRAB_TIMEOUT:
+        g_value_set_uint(value, self->grab_timeout);
+        break;
+      case PROP_AUTO_RECONNECT:
+        g_value_set_boolean(value, self->auto_reconnect);
+        break;
 #ifdef NVMM_ENABLED
-    case PROP_NVSURFACE_LAYOUT:
-      g_value_set_enum(value, self->nvsurface_layout);
-      break;
-    case PROP_GPU_ID:
-      g_value_set_uint(value, self->gpu_id);
-      break;
+      case PROP_NVSURFACE_LAYOUT:
+        g_value_set_enum(value, self->nvsurface_layout);
+        break;
+      case PROP_GPU_ID:
+        g_value_set_uint(value, self->gpu_id);
+        break;
 #endif
-    default:
-      G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
-      break;
-  }
-
-  GST_OBJECT_UNLOCK(self);
+      default:
+        G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
+        break;
+    }
+  });
 }
 
 static void gst_pylon_src_finalize(GObject* object) {
@@ -726,26 +793,16 @@ static void gst_pylon_src_finalize(GObject* object) {
 
   /* Clean up any session opened early via GstChildProxy in NULL state if the
    * element was unreffed without ever transitioning READY -> NULL (stop). */
-  g_mutex_lock(&self->session_lock);
-  gst_pylon_release_buffer_pool(&self->repack_pool, &self->repack_pool_size);
-  if (self->session) {
-    gst_pylon_src_discard_session(self);
+  {
+    ScopedGMutexLock lock(self->session_lock);
+    auto& impl = gst_pylon_src_impl(self);
+    impl.repack_pool.Reset();
+    if (impl.session) {
+      gst_pylon_src_discard_session(self);
+    }
+    impl.~PylonSrcImpl();
   }
-  self->session.~unique_ptr();
-  g_mutex_unlock(&self->session_lock);
   g_mutex_clear(&self->session_lock);
-
-  g_free(self->device_user_name);
-  self->device_user_name = NULL;
-
-  g_free(self->device_serial_number);
-  self->device_serial_number = NULL;
-
-  g_free(self->user_set);
-  self->user_set = NULL;
-
-  g_free(self->pfs_location);
-  self->pfs_location = NULL;
 
   G_OBJECT_CLASS(gst_pylon_src_parent_class)->finalize(object);
 }
@@ -753,65 +810,50 @@ static void gst_pylon_src_finalize(GObject* object) {
 /* get caps from subclass */
 static GstCaps* gst_pylon_src_get_caps(GstBaseSrc* src, GstCaps* filter) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  GstCaps* outcaps = NULL;
-  GError* error = NULL;
 
-  g_mutex_lock(&self->session_lock);
-  try {
-    if (!self->session) {
-      outcaps = gst_pad_get_pad_template_caps(GST_BASE_SRC_PAD(self));
-      GST_INFO_OBJECT(
-          self,
-          "Camera not open yet, returning src template caps %" GST_PTR_FORMAT,
-          (gpointer)outcaps);
-      goto out;
-    }
+  return TranslateExceptions(
+      self, "Failed to get caps.", static_cast<GstCaps*>(nullptr),
+      [&]() -> GstCaps* {
+        UniqueGstCaps outcaps;
+        UniqueGError error;
 
-    outcaps = self->session->QueryConfiguration(&error);
+        {
+          ScopedGMutexLock lock(self->session_lock);
+          auto& impl = gst_pylon_src_impl(self);
+          if (!impl.session) {
+            outcaps.reset(
+                gst_pad_get_pad_template_caps(GST_BASE_SRC_PAD(self)));
+            GST_INFO_OBJECT(self,
+                            "Camera not open yet, returning src template caps "
+                            "%" GST_PTR_FORMAT,
+                            (gpointer)outcaps.get());
+            return outcaps.release();
+          }
 
-    if (outcaps == NULL && error) {
-      goto log_gst_error;
-    }
+          GError* raw_err = nullptr;
+          outcaps.reset(impl.session->QueryConfiguration(&raw_err));
+          error.reset(raw_err);
+        }
 
-    GST_DEBUG_OBJECT(self, "Camera returned caps %" GST_PTR_FORMAT,
-                     (gpointer)outcaps);
+        if (!outcaps) {
+          GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to get caps."),
+                            ("%s", error ? error->message : "Unknown error"));
+          return nullptr;
+        }
 
-    if (filter) {
-      GstCaps* tmp = outcaps;
+        GST_DEBUG_OBJECT(self, "Camera returned caps %" GST_PTR_FORMAT,
+                         (gpointer)outcaps.get());
 
-      GST_DEBUG_OBJECT(self, "Filtering with %" GST_PTR_FORMAT,
-                       (gpointer)filter);
+        if (filter) {
+          GST_DEBUG_OBJECT(self, "Filtering with %" GST_PTR_FORMAT,
+                           (gpointer)filter);
+          outcaps.reset(gst_caps_intersect(outcaps.get(), filter));
+        }
 
-      outcaps = gst_caps_intersect(outcaps, filter);
-      gst_caps_unref(tmp);
-    }
-
-    GST_INFO_OBJECT(self, "Returning caps %" GST_PTR_FORMAT, (gpointer)outcaps);
-  } catch (const GenICam::GenericException& e) {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to get caps."),
-                      ("%s", e.GetDescription()));
-    if (outcaps) {
-      gst_caps_unref(outcaps);
-      outcaps = NULL;
-    }
-    goto out;
-  }
-
-  goto out;
-
-log_gst_error:
-  if (error) {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to get caps."),
-                      ("%s", error->message));
-    g_error_free(error);
-  } else {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to get caps."),
-                      ("Unknown error"));
-  }
-
-out:
-  g_mutex_unlock(&self->session_lock);
-  return outcaps;
+        GST_INFO_OBJECT(self, "Returning caps %" GST_PTR_FORMAT,
+                        (gpointer)outcaps.get());
+        return outcaps.release();
+      });
 }
 
 static gboolean gst_pylon_src_is_bayer(GstStructure* st) {
@@ -828,285 +870,213 @@ static gboolean gst_pylon_src_is_bayer(GstStructure* st) {
 /* called if, in negotiation, caps need fixating */
 static GstCaps* gst_pylon_src_fixate(GstBaseSrc* src, GstCaps* caps) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  GstCaps* outcaps = NULL;
-  GstStructure* st = NULL;
-  GstCapsFeatures* features = NULL;
-  const GValue* width_field = NULL;
-  static const gint width_1080p = 1920;
-  static const gint height_1080p = 1080;
-  gint preferred_framerate_num = 30;
-  gint preferred_framerate_den = 1;
-  gint preferred_width_adjusted = 0;
 
-  /* get the configured width/height after applying userset and pfs */
-  gint preferred_width = width_1080p;
-  gint preferred_height = height_1080p;
-  std::string preferred_gst_format;
-  gdouble configured_fps = 0.0;
-  g_mutex_lock(&self->session_lock);
-  if (self->session) {
-    self->session->GetStartupGeometry(&preferred_width, &preferred_height);
-    self->session->GetPreferredCapsValues(&preferred_gst_format,
-                                          &configured_fps);
-    if (configured_fps > 0.0) {
-      gst_util_double_to_fraction(configured_fps, &preferred_framerate_num,
-                                  &preferred_framerate_den);
-    }
-  }
-  g_mutex_unlock(&self->session_lock);
+  return TranslateExceptions(self, nullptr, caps, [&]() -> GstCaps* {
+    GstPylonFixatePrefs prefs;
 
-  GST_DEBUG_OBJECT(self, "Fixating caps %" GST_PTR_FORMAT, (gpointer)caps);
-
-  if (gst_caps_is_fixed(caps)) {
-    GST_DEBUG_OBJECT(self, "Caps are already fixed");
-    return caps;
-  }
-
-  if (configured_fps > 0) {
-    GstCaps* preferred = gst_caps_copy(caps);
-    gst_caps_set_simple(preferred, "framerate", GST_TYPE_FRACTION,
-                        preferred_framerate_num, preferred_framerate_den, NULL);
-    GstCaps* matching =
-        gst_caps_intersect_full(caps, preferred, GST_CAPS_INTERSECT_FIRST);
-    gst_caps_unref(preferred);
-    if (!gst_caps_is_empty(matching)) {
-      gst_caps_unref(caps);
-      caps = matching;
-    } else {
-      gst_caps_unref(matching);
-    }
-  }
-
-  /* Select the structure containing preferred_gst_format when PFS/UserSet
-   * configured a specific PixelFormat (e.g. Bayer in structure 1 vs raw in 0).
-   */
-  guint chosen_idx = 0;
-  if (!preferred_gst_format.empty()) {
-    const guint n_structs = gst_caps_get_size(caps);
-    for (guint i = 0; i < n_structs; ++i) {
-      const GstStructure* cand = gst_caps_get_structure(caps, i);
-      const GValue* fmt_val = gst_structure_get_value(cand, "format");
-      if (!fmt_val) {
-        continue;
-      }
-      if (G_VALUE_HOLDS_STRING(fmt_val)) {
-        if (preferred_gst_format == g_value_get_string(fmt_val)) {
-          chosen_idx = i;
-          break;
-        }
-      } else if (GST_VALUE_HOLDS_LIST(fmt_val)) {
-        bool found = false;
-        const guint list_len = gst_value_list_get_size(fmt_val);
-        for (guint j = 0; j < list_len; ++j) {
-          const GValue* item = gst_value_list_get_value(fmt_val, j);
-          if (G_VALUE_HOLDS_STRING(item) &&
-              preferred_gst_format == g_value_get_string(item)) {
-            chosen_idx = i;
-            found = true;
-            break;
-          }
-        }
-        if (found) {
-          break;
-        }
+    /* get the configured width/height after applying userset and pfs */
+    {
+      ScopedGMutexLock lock(self->session_lock);
+      auto& impl = gst_pylon_src_impl(self);
+      if (impl.session) {
+        impl.session->GetStartupGeometry(&prefs.preferred_width,
+                                         &prefs.preferred_height);
+        impl.session->GetPreferredCapsValues(&prefs.preferred_gst_format,
+                                             &prefs.configured_fps);
       }
     }
-  }
 
-  outcaps = gst_caps_new_empty();
-  st = gst_structure_copy(gst_caps_get_structure(caps, chosen_idx));
-  features = gst_caps_features_copy(gst_caps_get_features(caps, chosen_idx));
-  width_field = gst_structure_get_value(st, "width");
-  gst_caps_unref(caps);
+    GST_DEBUG_OBJECT(self, "Fixating caps %" GST_PTR_FORMAT, (gpointer)caps);
 
-  if (!preferred_gst_format.empty()) {
-    gst_structure_fixate_field_string(st, "format",
-                                      preferred_gst_format.c_str());
-  }
-
-  if (gst_pylon_src_is_bayer(st) && GST_VALUE_HOLDS_INT_RANGE(width_field)) {
-    preferred_width_adjusted = GST_ROUND_DOWN_4(preferred_width);
-    if (preferred_width_adjusted < gst_value_get_int_range_min(width_field)) {
-      preferred_width_adjusted =
-          GST_ROUND_DOWN_4(gst_value_get_int_range_max(width_field));
+    if (gst_caps_is_fixed(caps)) {
+      GST_DEBUG_OBJECT(self, "Caps are already fixed");
+      return caps;
     }
-  } else {
-    preferred_width_adjusted = preferred_width;
-  }
 
-  gst_structure_fixate_field_nearest_int(st, "width", preferred_width_adjusted);
-  gst_structure_fixate_field_nearest_int(st, "height", preferred_height);
-  gst_structure_fixate_field_nearest_fraction(
-      st, "framerate", preferred_framerate_num, preferred_framerate_den);
+    GstCaps* outcaps = FixateCaps(caps, prefs);
 
-  gst_caps_append_structure_full(outcaps, st, features);
+    GST_INFO_OBJECT(self, "Fixated caps to %" GST_PTR_FORMAT,
+                    (gpointer)outcaps);
 
-  /* fixate the remainder of the fields */
-  outcaps = gst_caps_fixate(outcaps);
-
-  GST_INFO_OBJECT(self, "Fixated caps to %" GST_PTR_FORMAT, (gpointer)outcaps);
-
-  return outcaps;
+    return outcaps;
+  });
 }
 
 // GstBaseSrc can reuse unchanged fixed caps during renegotiation. Reapply
 // them when a child write changed the hardware since the last set_caps.
 static gboolean gst_pylon_src_negotiate(GstBaseSrc* src) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  if (!GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->negotiate(src))
-    return FALSE;
-  if (!g_atomic_int_get(&self->rate_changed)) return TRUE;
 
-  // Under an active frame trigger, caps are nominal. A limiter write must
-  // not stop/restart grabbing and drop a pulse.
-  g_mutex_lock(&self->session_lock);
-  const gboolean triggered = self->session && self->session->HasActiveTrigger();
-  g_mutex_unlock(&self->session_lock);
-  if (triggered) {
-    g_atomic_int_set(&self->rate_changed, FALSE);
-    return TRUE;
-  }
+  return TranslateExceptions(
+      self, "Failed to negotiate caps.", FALSE, [&]() -> gboolean {
+        if (!GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->negotiate(src))
+          return FALSE;
+        if (!g_atomic_int_get(&self->rate_changed)) return TRUE;
 
-  GstCaps* caps = gst_pad_get_current_caps(GST_BASE_SRC_PAD(src));
-  if (!caps) return FALSE;
-  gboolean ok = gst_pylon_src_set_caps(src, caps);
-  gst_caps_unref(caps);
-  return ok;
+        // Under an active frame trigger, caps are nominal. A limiter write must
+        // not stop/restart grabbing and drop a pulse.
+        gboolean triggered = FALSE;
+        {
+          ScopedGMutexLock lock(self->session_lock);
+          auto& impl = gst_pylon_src_impl(self);
+          triggered = impl.session && impl.session->HasActiveTrigger();
+        }
+        if (triggered) {
+          g_atomic_int_set(&self->rate_changed, FALSE);
+          return TRUE;
+        }
+
+        UniqueGstCaps caps(gst_pad_get_current_caps(GST_BASE_SRC_PAD(src)));
+        if (!caps) return FALSE;
+        return gst_pylon_src_set_caps(src, caps.get());
+      });
 }
 
 static gboolean gst_pylon_src_set_caps(GstBaseSrc* src, GstCaps* caps) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  GstStructure* st = NULL;
-  gint numerator = 0;
-  gint denominator = 0;
-  gint width = 0;
   static const gint byte_alignment = 4;
-  gchar* error_msg = NULL;
-  GError* error = NULL;
-  gboolean ret = FALSE;
-  gboolean rate_conflict = FALSE;
-  const gchar* action = NULL;
-  guint max_pending_frames = PROP_MAX_PENDING_FRAMES_DEFAULT;
 
-  g_mutex_lock(&self->session_lock);
-  if (!self->session) {
-    action = "configure";
-    error_msg = g_strdup("Camera instance not initialised");
-    goto error;
-  }
+  return TranslateExceptions(
+      self, "Failed to configure camera.", FALSE, [&]() -> gboolean {
+        std::string error_msg;
+        const gchar* action = "configure";
+        gboolean rate_conflict = FALSE;
+        bool post_latency = false;
 
-  try {
-    GST_INFO_OBJECT(self, "Setting new caps: %" GST_PTR_FORMAT, (gpointer)caps);
+        {
+          ScopedGMutexLock lock(self->session_lock);
+          auto& impl = gst_pylon_src_impl(self);
+          if (!impl.session) {
+            error_msg = "Camera instance not initialised";
+          } else {
+            auto stop_after_error = [&]() noexcept {
+              try {
+                GError* stop_error = nullptr;
+                impl.session->Stop(&stop_error);
+                g_clear_error(&stop_error);
+              } catch (...) {
+              }
+            };
 
-    st = gst_caps_get_structure(caps, 0);
-    gst_structure_get_int(st, "width", &width);
+            try {
+              GST_INFO_OBJECT(self, "Setting new caps: %" GST_PTR_FORMAT,
+                              (gpointer)caps);
 
-    if (gst_pylon_src_is_bayer(st) && 0 != width % byte_alignment) {
-      action = "configure";
-      error_msg = g_strdup(
-          "Bayer formats require the width to be word aligned (4 bytes).");
-      goto error;
-    }
+              GstStructure* st = gst_caps_get_structure(caps, 0);
+              gint width = 0;
+              gst_structure_get_int(st, "width", &width);
 
-    gst_structure_get_fraction(st, "framerate", &numerator, &denominator);
+              if (gst_pylon_src_is_bayer(st) && 0 != width % byte_alignment) {
+                error_msg =
+                    "Bayer formats require the width to be word aligned "
+                    "(4 bytes).";
+              } else {
+                gint numerator = 0;
+                gint denominator = 0;
+                gst_structure_get_fraction(st, "framerate", &numerator,
+                                           &denominator);
 
-    g_atomic_int_set(&self->rate_changed, FALSE);
-    GST_OBJECT_LOCK(self);
-    max_pending_frames = self->max_pending_frames;
-    GST_OBJECT_UNLOCK(self);
+                g_atomic_int_set(&self->rate_changed, FALSE);
+                guint max_pending_frames = PROP_MAX_PENDING_FRAMES_DEFAULT;
+                {
+                  ScopedGstObjectLock obj_lock(self);
+                  max_pending_frames = self->max_pending_frames;
+                }
 
-    ret = self->session->Stop(&error);
-    if (FALSE == ret && error) {
-      action = "stop";
-      goto log_error;
-    }
+                UniqueGError error;
+                auto capture_gerror = [&](const gchar* failed_action,
+                                          GError* raw_err) {
+                  action = failed_action;
+                  error.reset(raw_err);
+                  rate_conflict = g_error_matches(error.get(), GST_CORE_ERROR,
+                                                  GST_CORE_ERROR_NEGOTIATION);
+                  error_msg = error ? error->message : "Unknown error";
+                  stop_after_error();
+                };
 
-    ret = self->session->SetConfiguration(caps, &error);
-    if (FALSE == ret && error) {
-      action = "configure";
-      goto log_error;
-    }
+                GError* raw_err = nullptr;
+                if (!impl.session->Stop(&raw_err) && raw_err) {
+                  capture_gerror("stop", raw_err);
+                } else if (!impl.session->SetConfiguration(caps, &raw_err) &&
+                           raw_err) {
+                  capture_gerror("configure", raw_err);
+                } else {
+                  impl.session->SetMaxPendingFrames(max_pending_frames);
+                  if (!impl.session->Start(&raw_err) && raw_err) {
+                    capture_gerror("start", raw_err);
+                  } else {
+                    {
+                      ScopedGstObjectLock obj_lock(self);
+                      if (numerator != 0) {
+                        self->duration = gst_util_uint64_scale(
+                            GST_SECOND, denominator, numerator);
+                      } else {
+                        self->duration = GST_CLOCK_TIME_NONE;
+                      }
+                    }
+                    post_latency = true;
 
-    self->session->SetMaxPendingFrames(max_pending_frames);
+                    if (gst_pylon_src_is_bayer(st)) {
+                      gint height = 0;
+                      gst_video_info_init(&self->video_info);
+                      gst_structure_get_int(st, "height", &height);
+                      self->video_info.width = width;
+                      self->video_info.height = height;
+                    } else if (!gst_video_info_from_caps(&self->video_info,
+                                                         caps)) {
+                      action = "parse";
+                      error_msg =
+                          "Failed to parse GstVideoInfo from negotiated caps";
+                      post_latency = false;
+                      stop_after_error();
+                    }
+                  }
+                }
+              }
+            } catch (const GenICam::GenericException& e) {
+              action = "configure";
+              error_msg = e.GetDescription();
+              post_latency = false;
+              stop_after_error();
+            } catch (const std::exception& e) {
+              action = "configure";
+              error_msg = e.what();
+              post_latency = false;
+              stop_after_error();
+            } catch (...) {
+              action = "configure";
+              error_msg = "Unknown C++ exception";
+              post_latency = false;
+              stop_after_error();
+            }
+          }
+        }
 
-    ret = self->session->Start(&error);
-    if (FALSE == ret && error) {
-      action = "start";
-      goto log_error;
-    }
+        if (post_latency) {
+          gst_element_post_message(
+              GST_ELEMENT_CAST(self),
+              gst_message_new_latency(GST_OBJECT_CAST(self)));
+        }
 
-    GST_OBJECT_LOCK(self);
-    if (numerator != 0) {
-      self->duration =
-          gst_util_uint64_scale(GST_SECOND, denominator, numerator);
-    } else {
-      self->duration = GST_CLOCK_TIME_NONE;
-    }
-    GST_OBJECT_UNLOCK(self);
-    gst_element_post_message(GST_ELEMENT_CAST(self),
-                             gst_message_new_latency(GST_OBJECT_CAST(self)));
+        if (error_msg.empty()) {
+          return TRUE;
+        }
 
-    if (gst_pylon_src_is_bayer(st)) {
-      gint height = 0;
-      gst_video_info_init(&self->video_info);
-      gst_structure_get_int(st, "height", &height);
-      self->video_info.width = width;
-      self->video_info.height = height;
-      ret = TRUE;
-    } else {
-      ret = gst_video_info_from_caps(&self->video_info, caps);
-      if (!ret) {
-        action = "parse";
-        error_msg =
-            g_strdup("Failed to parse GstVideoInfo from negotiated caps");
-        goto error_after_start;
-      }
-    }
-  } catch (const GenICam::GenericException& e) {
-    action = "configure";
-    error_msg = g_strdup(e.GetDescription());
-    ret = FALSE;
-    goto error_after_start;
-  } catch (const std::exception& e) {
-    action = "configure";
-    error_msg = g_strdup(e.what());
-    ret = FALSE;
-    goto error_after_start;
-  }
-
-  goto out;
-
-log_error:
-  rate_conflict =
-      g_error_matches(error, GST_CORE_ERROR, GST_CORE_ERROR_NEGOTIATION);
-  error_msg = g_strdup(error->message);
-  g_error_free(error);
-
-error_after_start:
-  if (self->session) {
-    GError* stop_error = NULL;
-    self->session->Stop(&stop_error);
-    g_clear_error(&stop_error);
-  }
-
-error:
-  g_mutex_unlock(&self->session_lock);
-  if (rate_conflict) {
-    GST_ELEMENT_WARNING(self, CORE, NEGOTIATION, ("%s", error_msg),
-                        ("Free-running capture requires framerate caps to "
-                         "agree with an explicitly activated camera rate "
-                         "limiter. Triggered capture treats caps as nominal."));
-    GST_ELEMENT_ERROR(self, CORE, NEGOTIATION, ("%s", error_msg), (NULL));
-  } else {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to %s camera.", action),
-                      ("%s", error_msg));
-  }
-  g_free(error_msg);
-  return ret;
-
-out:
-  g_mutex_unlock(&self->session_lock);
-  return ret;
+        if (rate_conflict) {
+          GST_ELEMENT_WARNING(
+              self, CORE, NEGOTIATION, ("%s", error_msg.c_str()),
+              ("Free-running capture requires framerate caps to "
+               "agree with an explicitly activated camera rate "
+               "limiter. Triggered capture treats caps as nominal."));
+          GST_ELEMENT_ERROR(self, CORE, NEGOTIATION, ("%s", error_msg.c_str()),
+                            (NULL));
+        } else {
+          GST_ELEMENT_ERROR(self, LIBRARY, FAILED,
+                            ("Failed to %s camera.", action),
+                            ("%s", error_msg.c_str()));
+        }
+        return FALSE;
+      });
 }
 
 /* setup allocation query */
@@ -1128,12 +1098,13 @@ static gboolean gst_pylon_src_teardown_session(GstPylonSrc* self,
   g_return_val_if_fail(self, FALSE);
   g_return_val_if_fail(error && *error == NULL, FALSE);
 
-  if (!self->session) {
+  auto& impl = gst_pylon_src_impl(self);
+  if (!impl.session) {
     return TRUE;
   }
 
-  const gboolean stopped = self->session->Stop(error);
-  self->session.reset();
+  const gboolean stopped = impl.session->Stop(error);
+  impl.session.reset();
 
   return stopped && *error == NULL;
 }
@@ -1143,37 +1114,29 @@ static gboolean gst_pylon_src_create_session(GstPylonSrc* self,
   g_return_val_if_fail(self, FALSE);
   g_return_val_if_fail(error && *error == NULL, FALSE);
 
-  gchar* device_user_name = NULL;
-  gchar* device_serial_number = NULL;
-  gchar* user_set = NULL;
-  gchar* pfs_location = NULL;
-  gint device_index = PROP_DEVICE_INDEX_DEFAULT;
-  gboolean enable_correction = PROP_ENABLE_CORRECTION_DEFAULT;
+  auto& impl = gst_pylon_src_impl(self);
+  DeviceSelector device;
+  SessionConfig config;
   guint grab_timeout = PROP_GRAB_TIMEOUT_DEFAULT;
   gboolean auto_reconnect = PROP_AUTO_RECONNECT_DEFAULT;
 #ifdef NVMM_ENABLED
   GstPylonNvsurfaceLayoutEnum nvsurface_layout = PROP_NVSURFACE_LAYOUT_DEFAULT;
   guint gpu_id = PROP_GPU_ID_DEFAULT;
 #endif
-  std::unique_ptr<GstPylonSession> new_session;
 
-  GST_OBJECT_LOCK(self);
-  device_user_name =
-      self->device_user_name ? g_strdup(self->device_user_name) : NULL;
-  device_serial_number =
-      self->device_serial_number ? g_strdup(self->device_serial_number) : NULL;
-  user_set = self->user_set ? g_strdup(self->user_set) : NULL;
-  pfs_location = self->pfs_location ? g_strdup(self->pfs_location) : NULL;
-  device_index = self->device_index;
-  enable_correction = self->enable_correction;
-  grab_timeout = self->grab_timeout;
-  auto_reconnect = self->auto_reconnect;
+  {
+    ScopedGstObjectLock obj_lock(self);
+    device = impl.device;
+    config = impl.config;
+    grab_timeout = self->grab_timeout;
+    auto_reconnect = self->auto_reconnect;
 #ifdef NVMM_ENABLED
-  nvsurface_layout = self->nvsurface_layout;
-  gpu_id = self->gpu_id;
+    nvsurface_layout = self->nvsurface_layout;
+    gpu_id = self->gpu_id;
 #endif
-  GST_OBJECT_UNLOCK(self);
+  }
 
+  std::unique_ptr<GstPylonSession> new_session;
   try {
     GST_INFO_OBJECT(
         self,
@@ -1182,20 +1145,22 @@ static gboolean gst_pylon_src_create_session(GstPylonSrc* self,
         "\n\tPFS "
         "filepath: %s \n\tEnable correction: %s.\n"
         "If defined, the PFS file will override the user set configuration.",
-        device_user_name, device_serial_number, device_index, user_set,
-        pfs_location, ((enable_correction) ? "True" : "False"));
+        device.user_name.empty() ? "(null)" : device.user_name.c_str(),
+        device.serial_number.empty() ? "(null)" : device.serial_number.c_str(),
+        device.index,
+        config.user_set.empty() ? "(null)" : config.user_set.c_str(),
+        config.pfs_location.empty() ? "(null)" : config.pfs_location.c_str(),
+        config.enable_correction ? "True" : "False");
 
-    new_session = GstPylonSession::Create(
-        GST_ELEMENT_CAST(self), device_user_name, device_serial_number,
-        device_index, user_set, pfs_location, enable_correction, error);
+    new_session =
+        GstPylonSession::Create(GST_ELEMENT_CAST(self), device, config, error);
     if (new_session) {
       new_session->SetGrabTimeout(grab_timeout);
       new_session->SetAutoReconnect(auto_reconnect);
-      GObject* cam_obj = new_session->RefCamera();
+      UniqueGObject<GObject> cam_obj(new_session->RefCamera());
       if (cam_obj) {
         gst_pylon_object_set_framerate_callback(
-            cam_obj, gst_pylon_src_on_framerate_changed, self);
-        g_object_unref(cam_obj);
+            cam_obj.get(), gst_pylon_src_on_framerate_changed, self);
       }
 #ifdef NVMM_ENABLED
       new_session->SetNvsurfaceLayout(nvsurface_layout);
@@ -1205,44 +1170,41 @@ static gboolean gst_pylon_src_create_session(GstPylonSrc* self,
   } catch (const GenICam::GenericException& e) {
     g_set_error(error, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED, "%s",
                 e.GetDescription());
-    goto out;
+    return FALSE;
   } catch (const std::exception& e) {
     g_set_error(error, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED, "%s",
                 e.what());
-    goto out;
+    return FALSE;
+  } catch (...) {
+    g_set_error(error, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
+                "Unknown C++ exception");
+    return FALSE;
   }
 
-  if (!*error) {
-    self->session = std::move(new_session);
-#ifdef GST_PYLON_ENABLE_TEST_HOOKS
-    if (self->test_fail_next_grabs > 0) {
-      self->session->TestFailNextGrabs(self->test_fail_next_grabs);
-      self->test_fail_next_grabs = 0;
-    }
-#endif
-  }
-
-out:
-  new_session.reset();
-  g_free(device_user_name);
-  g_free(device_serial_number);
-  g_free(user_set);
-  g_free(pfs_location);
   if (*error) {
     return FALSE;
   }
+
+  impl.session = std::move(new_session);
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+  if (self->test_fail_next_grabs > 0) {
+    impl.session->TestFailNextGrabs(self->test_fail_next_grabs);
+    self->test_fail_next_grabs = 0;
+  }
+#endif
 
   return TRUE;
 }
 
 static void gst_pylon_src_discard_session(GstPylonSrc* self) {
-  if (!self->session) {
+  auto& impl = gst_pylon_src_impl(self);
+  if (!impl.session) {
     return;
   }
 
   try {
     GError* cleanup_error = NULL;
-    if (!self->session->Stop(&cleanup_error) && cleanup_error) {
+    if (!impl.session->Stop(&cleanup_error) && cleanup_error) {
       GST_WARNING_OBJECT(self, "Ignoring stop error during cleanup: %s",
                          cleanup_error->message);
       g_error_free(cleanup_error);
@@ -1250,28 +1212,39 @@ static void gst_pylon_src_discard_session(GstPylonSrc* self) {
   } catch (const GenICam::GenericException& e) {
     GST_WARNING_OBJECT(self, "Ignoring exception during cleanup stop: %s",
                        e.GetDescription());
+  } catch (const std::exception& e) {
+    GST_WARNING_OBJECT(self, "Ignoring exception during cleanup stop: %s",
+                       e.what());
+  } catch (...) {
+    GST_WARNING_OBJECT(self, "Ignoring unknown exception during cleanup stop");
   }
 
   try {
-    self->session.reset();
+    impl.session.reset();
   } catch (const GenICam::GenericException& e) {
     GST_WARNING_OBJECT(self, "Ignoring exception during cleanup free: %s",
                        e.GetDescription());
+  } catch (const std::exception& e) {
+    GST_WARNING_OBJECT(self, "Ignoring exception during cleanup free: %s",
+                       e.what());
+  } catch (...) {
+    GST_WARNING_OBJECT(self, "Ignoring unknown exception during cleanup free");
   }
 }
 
 static GObject* gst_pylon_src_ref_child(GstPylonSrc* self, guint property_id) {
   g_return_val_if_fail(self, NULL);
 
-  if (!self->session) {
+  auto& impl = gst_pylon_src_impl(self);
+  if (!impl.session) {
     return NULL;
   }
 
   switch (property_id) {
     case PROP_CAM:
-      return self->session->RefCamera();
+      return impl.session->RefCamera();
     case PROP_STREAM:
-      return self->session->RefStreamGrabber();
+      return impl.session->RefStreamGrabber();
     default:
       return NULL;
   }
@@ -1289,114 +1262,134 @@ static guint gst_pylon_src_child_name_to_property_id(const gchar* name) {
   return PROP_0;
 }
 
-/* Caller must hold self->session_lock */
-static gboolean gst_pylon_src_start_locked(GstPylonSrc* self) {
-  GError* error = NULL;
-  gboolean ret = TRUE;
-  gboolean same_device = TRUE;
-  gchar* user_set = NULL;
-  gchar* pfs_location = NULL;
-  gboolean enable_correction = PROP_ENABLE_CORRECTION_DEFAULT;
+/* Caller must hold self->session_lock. Never posts GST_ELEMENT_ERROR while
+ * holding session_lock; callers report *error after unlocking. */
+static gboolean gst_pylon_src_start_locked(GstPylonSrc* self, GError** error) {
+  g_return_val_if_fail(self, FALSE);
+  g_return_val_if_fail(error && *error == NULL, FALSE);
 
-  GST_OBJECT_LOCK(self);
-  same_device = self->session && self->session->MatchesRequestedDevice(
-                                     self->device_index, self->device_user_name,
-                                     self->device_serial_number);
-  user_set = self->user_set ? g_strdup(self->user_set) : NULL;
-  pfs_location = self->pfs_location ? g_strdup(self->pfs_location) : NULL;
-  enable_correction = self->enable_correction;
-  GST_OBJECT_UNLOCK(self);
+  auto& impl = gst_pylon_src_impl(self);
+  DeviceSelector device;
+  SessionConfig config;
+  {
+    ScopedGstObjectLock obj_lock(self);
+    device = impl.device;
+    config = impl.config;
+  }
+
+  const gboolean same_device =
+      impl.session && impl.session->MatchesRequestedDevice(device);
 
   if (same_device) {
     GST_INFO_OBJECT(
         self, "Reusing open device; ensuring user-set/PFS/enable-correction");
-    ret = self->session->EnsureConfigured(user_set, pfs_location,
-                                          enable_correction, &error);
-    g_free(user_set);
-    g_free(pfs_location);
-    if (!ret || error) {
-      goto log_gst_error;
+    const gboolean ret = impl.session->EnsureConfigured(config, error);
+    if (!ret || *error) {
+      gst_pylon_src_discard_session(self);
+      return FALSE;
     }
-    goto out;
+    return TRUE;
   }
 
-  g_free(user_set);
-  g_free(pfs_location);
-
   try {
-    if (self->session) {
-      if (!gst_pylon_src_teardown_session(self, &error)) {
-        ret = FALSE;
-        goto log_gst_error;
+    if (impl.session) {
+      if (!gst_pylon_src_teardown_session(self, error)) {
+        gst_pylon_src_discard_session(self);
+        return FALSE;
       }
     }
 
-    if (!gst_pylon_src_create_session(self, &error)) {
-      ret = FALSE;
-      goto log_gst_error;
+    if (!gst_pylon_src_create_session(self, error)) {
+      gst_pylon_src_discard_session(self);
+      return FALSE;
     }
 
-    GST_OBJECT_LOCK(self);
-    self->duration = GST_CLOCK_TIME_NONE;
-    GST_OBJECT_UNLOCK(self);
+    {
+      ScopedGstObjectLock obj_lock(self);
+      self->duration = GST_CLOCK_TIME_NONE;
+    }
+    return TRUE;
   } catch (const GenICam::GenericException& e) {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to start camera."),
-                      ("%s", e.GetDescription()));
-    ret = FALSE;
-    goto out;
+    gst_pylon_src_discard_session(self);
+    g_set_error(error, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED, "%s",
+                e.GetDescription());
+    return FALSE;
+  } catch (const std::exception& e) {
+    gst_pylon_src_discard_session(self);
+    g_set_error(error, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED, "%s",
+                e.what());
+    return FALSE;
+  } catch (...) {
+    gst_pylon_src_discard_session(self);
+    g_set_error(error, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
+                "Unknown C++ exception");
+    return FALSE;
   }
-
-  goto out;
-
-log_gst_error:
-  gst_pylon_src_discard_session(self);
-  if (error) {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to start camera."),
-                      ("%s", error->message));
-    g_error_free(error);
-  } else {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to start camera."),
-                      ("Unknown error"));
-  }
-
-out:
-  return ret;
 }
 
 /* start and stop processing, ideal for opening/closing the resource */
 static gboolean gst_pylon_src_start(GstBaseSrc* src) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  g_mutex_lock(&self->session_lock);
-  const gboolean ret = gst_pylon_src_start_locked(self);
-  g_mutex_unlock(&self->session_lock);
-  return ret;
+  return TranslateExceptions(
+      self, "Failed to start camera.", FALSE, [&]() -> gboolean {
+        UniqueGError error;
+        gboolean ret = FALSE;
+        {
+          ScopedGMutexLock lock(self->session_lock);
+          GError* raw_err = nullptr;
+          ret = gst_pylon_src_start_locked(self, &raw_err);
+          error.reset(raw_err);
+        }
+        if (!ret) {
+          GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to start camera."),
+                            ("%s", error ? error->message : "Unknown error"));
+        }
+        return ret;
+      });
 }
 
 static gboolean gst_pylon_src_stop(GstBaseSrc* src) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  GError* error = NULL;
-  gboolean ret = TRUE;
+  return TranslateExceptions(
+      self, "Failed to stop camera.", FALSE, [&]() -> gboolean {
+        UniqueGError error;
+        std::string exc_msg;
+        gboolean ret = TRUE;
 
-  g_mutex_lock(&self->session_lock);
-  gst_pylon_release_buffer_pool(&self->repack_pool, &self->repack_pool_size);
-  try {
-    GST_INFO_OBJECT(self, "Stopping camera device");
+        {
+          ScopedGMutexLock lock(self->session_lock);
+          auto& impl = gst_pylon_src_impl(self);
+          impl.repack_pool.Reset();
+          try {
+            GST_INFO_OBJECT(self, "Stopping camera device");
+            GError* raw_err = nullptr;
+            ret = gst_pylon_src_teardown_session(self, &raw_err);
+            error.reset(raw_err);
+          } catch (const GenICam::GenericException& e) {
+            exc_msg = e.GetDescription();
+            gst_pylon_src_discard_session(self);
+            ret = FALSE;
+          } catch (const std::exception& e) {
+            exc_msg = e.what();
+            gst_pylon_src_discard_session(self);
+            ret = FALSE;
+          } catch (...) {
+            exc_msg = "Unknown C++ exception";
+            gst_pylon_src_discard_session(self);
+            ret = FALSE;
+          }
+        }
 
-    ret = gst_pylon_src_teardown_session(self, &error);
-    if (ret == FALSE && error) {
-      GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to close camera."),
-                        ("%s", error->message));
-      g_error_free(error);
-    }
-  } catch (const GenICam::GenericException& e) {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to stop camera."),
-                      ("%s", e.GetDescription()));
-    gst_pylon_src_discard_session(self);
-    ret = FALSE;
-  }
-  g_mutex_unlock(&self->session_lock);
+        if (!exc_msg.empty()) {
+          GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to stop camera."),
+                            ("%s", exc_msg.c_str()));
+        } else if (!ret && error) {
+          GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to close camera."),
+                            ("%s", error->message));
+        }
 
-  return ret;
+        return ret;
+      });
 }
 
 /* unlock any pending access to the resource. subclasses should unlock
@@ -1406,13 +1399,14 @@ static gboolean gst_pylon_src_unlock(GstBaseSrc* src) {
 
   GST_LOG_OBJECT(self, "unlock");
 
-  g_mutex_lock(&self->session_lock);
-  if (self->session) {
-    self->session->InterruptCapture();
-  }
-  g_mutex_unlock(&self->session_lock);
-
-  return TRUE;
+  return TranslateExceptions(self, nullptr, TRUE, [&]() -> gboolean {
+    ScopedGMutexLock lock(self->session_lock);
+    auto& impl = gst_pylon_src_impl(self);
+    if (impl.session) {
+      impl.session->InterruptCapture();
+    }
+    return TRUE;
+  });
 }
 
 static gboolean gst_pylon_src_unlock_stop(GstBaseSrc* src) {
@@ -1420,101 +1414,111 @@ static gboolean gst_pylon_src_unlock_stop(GstBaseSrc* src) {
 
   GST_LOG_OBJECT(self, "unlock_stop");
 
-  g_mutex_lock(&self->session_lock);
-  if (self->session) {
-    self->session->ClearCaptureInterrupt();
-  }
-  g_mutex_unlock(&self->session_lock);
-
-  return TRUE;
+  return TranslateExceptions(self, nullptr, TRUE, [&]() -> gboolean {
+    ScopedGMutexLock lock(self->session_lock);
+    auto& impl = gst_pylon_src_impl(self);
+    if (impl.session) {
+      impl.session->ClearCaptureInterrupt();
+    }
+    return TRUE;
+  });
 }
 
 /* notify subclasses of a query */
 static gboolean gst_pylon_src_query(GstBaseSrc* src, GstQuery* query) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  gboolean res = FALSE;
 
-  switch (GST_QUERY_TYPE(query)) {
-    case GST_QUERY_LATENCY: {
-      GstClockTime min_latency;
-      GstClockTime max_latency;
-      GstClockTime duration;
+  return TranslateExceptions(self, nullptr, FALSE, [&]() -> gboolean {
+    gboolean res = FALSE;
 
-      GST_OBJECT_LOCK(self);
-      duration = self->duration;
-      GST_OBJECT_UNLOCK(self);
+    switch (GST_QUERY_TYPE(query)) {
+      case GST_QUERY_LATENCY: {
+        GstClockTime min_latency;
+        GstClockTime max_latency;
+        GstClockTime duration;
 
-      if (GST_CLOCK_TIME_NONE == duration) {
-        GST_WARNING_OBJECT(
-            src, "Can't report latency since framerate is not fixated yet");
-        min_latency = 0;
-        max_latency = GST_CLOCK_TIME_NONE;
-      } else {
-        max_latency = min_latency = duration;
-      }
-
-      GST_DEBUG_OBJECT(
-          self, "report latency min %" GST_TIME_FORMAT " max %" GST_TIME_FORMAT,
-          GST_TIME_ARGS(min_latency), GST_TIME_ARGS(max_latency));
-
-      gst_query_set_latency(query, TRUE, min_latency, max_latency);
-
-      res = TRUE;
-      break;
-    }
-#ifdef GST_PYLON_ENABLE_TEST_HOOKS
-    case GST_QUERY_CUSTOM: {
-      GstStructure* st = gst_query_writable_structure(query);
-      if (st && gst_structure_has_name(st, "pylonsrc-test-runtime-use-count")) {
-        gst_structure_set(
-            st, "count", G_TYPE_UINT,
-            static_cast<guint>(GstPylonRuntime::UseCountForTest()), NULL);
-        res = TRUE;
-      } else if (st && gst_structure_has_name(
-                           st, "pylonsrc-test-trigger-disconnect")) {
-        g_mutex_lock(&self->session_lock);
-        if (self->session) {
-          self->session->TestTriggerDisconnect();
-          res = TRUE;
+        {
+          ScopedGstObjectLock obj_lock(self);
+          duration = self->duration;
         }
-        g_mutex_unlock(&self->session_lock);
-      } else if (st &&
-                 gst_structure_has_name(st, "pylonsrc-test-fail-alloc-nth")) {
-        gint nth = 0;
-        gst_structure_get_int(st, "nth", &nth);
-        GstPylonSysMemBufferFactory::TestSetFailOnAlloc(nth);
-        res = TRUE;
-      } else if (st && gst_structure_has_name(
-                           st, "pylonsrc-test-inject-std-exception")) {
-        gboolean enable = FALSE;
-        gst_structure_get_boolean(st, "enable", &enable);
-        gst_pylon_object_test_set_inject_std_exception(enable);
-        res = TRUE;
-      } else if (st &&
-                 gst_structure_has_name(st, "pylonsrc-test-fail-next-grabs")) {
-        gint count = 0;
-        gst_structure_get_int(st, "count", &count);
-        g_mutex_lock(&self->session_lock);
-        if (self->session) {
-          self->session->TestFailNextGrabs(count);
-          self->test_fail_next_grabs = 0;
+
+        if (GST_CLOCK_TIME_NONE == duration) {
+          GST_WARNING_OBJECT(
+              src, "Can't report latency since framerate is not fixated yet");
+          min_latency = 0;
+          max_latency = GST_CLOCK_TIME_NONE;
         } else {
-          self->test_fail_next_grabs = count;
+          max_latency = min_latency = duration;
         }
-        res = TRUE;
-        g_mutex_unlock(&self->session_lock);
-      } else {
-        res = GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->query(src, query);
-      }
-      break;
-    }
-#endif
-    default:
-      res = GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->query(src, query);
-      break;
-  }
 
-  return res;
+        GST_DEBUG_OBJECT(
+            self,
+            "report latency min %" GST_TIME_FORMAT " max %" GST_TIME_FORMAT,
+            GST_TIME_ARGS(min_latency), GST_TIME_ARGS(max_latency));
+
+        gst_query_set_latency(query, TRUE, min_latency, max_latency);
+
+        res = TRUE;
+        break;
+      }
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+      case GST_QUERY_CUSTOM: {
+        GstStructure* st = gst_query_writable_structure(query);
+        if (st &&
+            gst_structure_has_name(st, "pylonsrc-test-runtime-use-count")) {
+          gst_structure_set(
+              st, "count", G_TYPE_UINT,
+              static_cast<guint>(GstPylonRuntime::UseCountForTest()), NULL);
+          res = TRUE;
+        } else if (st && gst_structure_has_name(
+                             st, "pylonsrc-test-trigger-disconnect")) {
+          ScopedGMutexLock lock(self->session_lock);
+          auto& impl = gst_pylon_src_impl(self);
+          if (impl.session) {
+            impl.session->TestTriggerDisconnect();
+            res = TRUE;
+          }
+        } else if (st &&
+                   gst_structure_has_name(st, "pylonsrc-test-fail-alloc-nth")) {
+          gint nth = 0;
+          gst_structure_get_int(st, "nth", &nth);
+          GstPylonSysMemBufferFactory::TestSetFailOnAlloc(nth);
+          res = TRUE;
+        } else if (st && gst_structure_has_name(
+                             st, "pylonsrc-test-inject-std-exception")) {
+          gboolean enable = FALSE;
+          gst_structure_get_boolean(st, "enable", &enable);
+          gst_pylon_object_test_set_inject_std_exception(enable);
+          res = TRUE;
+        } else if (st && gst_structure_has_name(
+                             st, "pylonsrc-test-fail-next-grabs")) {
+          gint count = 0;
+          gst_structure_get_int(st, "count", &count);
+          {
+            ScopedGMutexLock lock(self->session_lock);
+            auto& impl = gst_pylon_src_impl(self);
+            if (impl.session) {
+              impl.session->TestFailNextGrabs(count);
+              self->test_fail_next_grabs = 0;
+            } else {
+              self->test_fail_next_grabs = count;
+            }
+          }
+          res = TRUE;
+        } else {
+          res =
+              GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->query(src, query);
+        }
+        break;
+      }
+#endif
+      default:
+        res = GST_BASE_SRC_CLASS(gst_pylon_src_parent_class)->query(src, query);
+        break;
+    }
+
+    return res;
+  });
 }
 
 /* add time metadata to buffer */
@@ -1524,7 +1528,6 @@ static void gst_pylon_src_add_metadata(GstPylonSrc* self, GstBuffer* buf,
   GstClockTime abs_time = arrival_clock_time;
   GstClockTime base_time = GST_CLOCK_TIME_NONE;
   GstClockTime timestamp = GST_CLOCK_TIME_NONE;
-  GstCaps* ref = NULL;
   guint64 offset = G_GUINT64_CONSTANT(0);
   GstVideoFormat format = GST_VIDEO_FORMAT_UNKNOWN;
   GstPylonMeta* pylon_meta = NULL;
@@ -1539,15 +1542,17 @@ static void gst_pylon_src_add_metadata(GstPylonSrc* self, GstBuffer* buf,
   pylon_meta = reinterpret_cast<GstPylonMeta*>(
       gst_buffer_get_meta(buf, GST_PYLON_META_API_TYPE));
 
-  GST_OBJECT_LOCK(self);
-  /* set duration */
-  GST_BUFFER_DURATION(buf) = self->duration;
+  {
+    ScopedGstObjectLock obj_lock(self);
+    /* set duration */
+    GST_BUFFER_DURATION(buf) = self->duration;
 
-  base_time = GST_ELEMENT(self)->base_time;
-  if (!GST_CLOCK_TIME_IS_VALID(abs_time) && (clock = GST_ELEMENT_CLOCK(self))) {
-    gst_object_ref(clock);
+    base_time = GST_ELEMENT(self)->base_time;
+    if (!GST_CLOCK_TIME_IS_VALID(abs_time) &&
+        (clock = GST_ELEMENT_CLOCK(self))) {
+      gst_object_ref(clock);
+    }
   }
-  GST_OBJECT_UNLOCK(self);
 
   /* Sample at delivery if no clock was available at arrival. Frames from
    * before the running-time origin belong at the start of that timeline. */
@@ -1567,10 +1572,9 @@ static void gst_pylon_src_add_metadata(GstPylonSrc* self, GstBuffer* buf,
   GST_BUFFER_OFFSET_END(buf) = offset + 1;
 
   /* add pylon timestamp as reference timestamp meta */
-  ref = gst_static_caps_get(&pylon_reference_timestamp_caps);
-  gst_buffer_add_reference_timestamp_meta(buf, ref, pylon_meta->timestamp,
+  UniqueGstCaps ref(gst_static_caps_get(&pylon_reference_timestamp_caps));
+  gst_buffer_add_reference_timestamp_meta(buf, ref.get(), pylon_meta->timestamp,
                                           GST_CLOCK_TIME_NONE);
-  gst_caps_unref(ref);
 
   /* add video meta data (raw video formats only; Bayer has format UNKNOWN) */
   format = GST_VIDEO_INFO_FORMAT(&self->video_info);
@@ -1594,9 +1598,9 @@ static void gst_pylon_src_add_metadata(GstPylonSrc* self, GstBuffer* buf,
  * format. If the camera pads rows, repack into a tightly packed buffer. */
 static GstBuffer* gst_pylon_src_repack_padded(GstPylonSrc* self,
                                               GstBuffer* buf) {
+  auto& impl = gst_pylon_src_impl(self);
   GstBuffer* out = gst_pylon_repack_padded_buffer(
-      &self->video_info, self->downstream_video_meta, &self->repack_pool,
-      &self->repack_pool_size, buf);
+      &self->video_info, self->downstream_video_meta, impl.repack_pool, buf);
   if (out != buf) {
     GST_LOG_OBJECT(self, "Repacked padded frame to tight stride");
   }
@@ -1607,53 +1611,49 @@ static GstBuffer* gst_pylon_src_repack_padded(GstPylonSrc* self,
  * implementation will call alloc and fill. */
 static GstFlowReturn gst_pylon_src_create(GstPushSrc* src, GstBuffer** buf) {
   GstPylonSrc* self = GST_PYLON_SRC(src);
-  GError* error = NULL;
-  gboolean pylon_ret = TRUE;
-  GstFlowReturn ret = GST_FLOW_OK;
-  gint capture_error = -1;
-  GstClockTime arrival_clock_time = GST_CLOCK_TIME_NONE;
 
-  try {
-    GST_OBJECT_LOCK(self);
-    capture_error = self->capture_error;
-    GST_OBJECT_UNLOCK(self);
+  return TranslateExceptions(
+      self, "Failed to create buffer.", GST_FLOW_ERROR, [&]() -> GstFlowReturn {
+        auto& impl = gst_pylon_src_impl(self);
+        UniqueGError error;
+        gboolean pylon_ret = TRUE;
+        GstPylonCaptureErrorEnum capture_error = PROP_CAPTURE_ERROR_DEFAULT;
+        GstClockTime arrival_clock_time = GST_CLOCK_TIME_NONE;
 
-    for (;;) {
-      pylon_ret = self->session->Capture(
-          buf, static_cast<GstPylonCaptureErrorEnum>(capture_error),
-          &arrival_clock_time, &error);
-      if (!pylon_ret || !g_atomic_int_get(&self->rate_changed)) break;
-      // A child write raced the blocking grab. Negotiate before delivery.
-      gst_clear_buffer(buf);
-      if (!gst_base_src_negotiate(GST_BASE_SRC(self)))
-        return GST_FLOW_NOT_NEGOTIATED;
-    }
+        {
+          ScopedGstObjectLock obj_lock(self);
+          capture_error = self->capture_error;
+        }
 
-    if (pylon_ret == FALSE) {
-      if (error) {
-        GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to create buffer."),
-                          ("%s", error->message));
-        g_error_free(error);
-        ret = GST_FLOW_ERROR;
-      } else {
-        GST_DEBUG_OBJECT(self, "Capture interrupted for flush/unlock");
-        ret = GST_FLOW_FLUSHING;
-      }
-      goto done;
-    }
+        for (;;) {
+          GError* raw_err = nullptr;
+          pylon_ret = impl.session->Capture(buf, capture_error,
+                                            &arrival_clock_time, &raw_err);
+          error.reset(raw_err);
+          if (!pylon_ret || !g_atomic_int_get(&self->rate_changed)) break;
+          // A child write raced the blocking grab. Negotiate before delivery.
+          gst_clear_buffer(buf);
+          if (!gst_base_src_negotiate(GST_BASE_SRC(self)))
+            return GST_FLOW_NOT_NEGOTIATED;
+        }
 
-    *buf = gst_pylon_src_repack_padded(self, *buf);
-    gst_pylon_src_add_metadata(self, *buf, arrival_clock_time);
+        if (pylon_ret == FALSE) {
+          if (error) {
+            GST_ELEMENT_ERROR(self, LIBRARY, FAILED,
+                              ("Failed to create buffer."),
+                              ("%s", error->message));
+            return GST_FLOW_ERROR;
+          }
+          GST_DEBUG_OBJECT(self, "Capture interrupted for flush/unlock");
+          return GST_FLOW_FLUSHING;
+        }
 
-    GST_LOG_OBJECT(self, "Created buffer %" GST_PTR_FORMAT, (gpointer)*buf);
-  } catch (const GenICam::GenericException& e) {
-    GST_ELEMENT_ERROR(self, LIBRARY, FAILED, ("Failed to create buffer."),
-                      ("%s", e.GetDescription()));
-    ret = GST_FLOW_ERROR;
-  }
+        *buf = gst_pylon_src_repack_padded(self, *buf);
+        gst_pylon_src_add_metadata(self, *buf, arrival_clock_time);
 
-done:
-  return ret;
+        GST_LOG_OBJECT(self, "Created buffer %" GST_PTR_FORMAT, (gpointer)*buf);
+        return GST_FLOW_OK;
+      });
 }
 
 static void gst_pylon_src_on_framerate_changed(gpointer user_data,
@@ -1670,26 +1670,44 @@ static void gst_pylon_src_on_framerate_changed(gpointer user_data,
 
 static gboolean gst_pylon_src_execute_command_action(
     GstPylonSrc* self, const gchar* command_name) {
-  g_mutex_lock(&self->session_lock);
-  if (!self->session) {
-    if (!gst_pylon_src_start_locked(self)) {
-      g_mutex_unlock(&self->session_lock);
+  return TranslateExceptions(self, nullptr, FALSE, [&]() -> gboolean {
+    UniqueGError start_error;
+    UniqueGError cmd_error;
+    gboolean started = TRUE;
+    gboolean ok = FALSE;
+
+    {
+      ScopedGMutexLock lock(self->session_lock);
+      auto& impl = gst_pylon_src_impl(self);
+      if (!impl.session) {
+        GError* raw_err = nullptr;
+        started = gst_pylon_src_start_locked(self, &raw_err);
+        start_error.reset(raw_err);
+      }
+      if (started) {
+        GError* raw_err = nullptr;
+        ok = impl.session->ExecuteCommand(command_name, &raw_err);
+        cmd_error.reset(raw_err);
+      }
+    }
+
+    if (!started) {
+      GST_ELEMENT_ERROR(
+          self, LIBRARY, FAILED, ("Failed to start camera."),
+          ("%s", start_error ? start_error->message : "Unknown error"));
       GST_ERROR_OBJECT(
           self, "Cannot execute command \"%s\": camera is not initialized",
           command_name ? command_name : "(null)");
       return FALSE;
     }
-  }
 
-  GError* error = NULL;
-  const gboolean ok = self->session->ExecuteCommand(command_name, &error);
-  g_mutex_unlock(&self->session_lock);
-  if (!ok && error) {
-    GST_WARNING_OBJECT(self, "execute-command \"%s\" failed: %s",
-                       command_name ? command_name : "(null)", error->message);
-    g_error_free(error);
-  }
-  return ok;
+    if (!ok && cmd_error) {
+      GST_WARNING_OBJECT(self, "execute-command \"%s\" failed: %s",
+                         command_name ? command_name : "(null)",
+                         cmd_error->message);
+    }
+    return ok;
+  });
 }
 
 static guint gst_pylon_src_child_proxy_get_children_count(
@@ -1700,33 +1718,49 @@ static guint gst_pylon_src_child_proxy_get_children_count(
 
 static GObject* gst_pylon_src_child_proxy_get_child_by_name(
     GstChildProxy* child_proxy, const gchar* name) {
-  (void)child_proxy;
   GstPylonSrc* self = GST_PYLON_SRC(child_proxy);
-  GObject* obj = NULL;
-  const guint property_id = gst_pylon_src_child_name_to_property_id(name);
 
-  GST_DEBUG_OBJECT(self, "Looking for child \"%s\"", name);
+  return TranslateExceptions(
+      self, "Failed to start camera.", static_cast<GObject*>(nullptr),
+      [&]() -> GObject* {
+        const guint property_id = gst_pylon_src_child_name_to_property_id(name);
 
-  if (property_id == PROP_0) {
-    GST_ERROR_OBJECT(
-        self, "No child named \"%s\". Use \"cam\" or \"stream\"  instead.",
-        name);
-    return NULL;
-  }
+        GST_DEBUG_OBJECT(self, "Looking for child \"%s\"", name);
 
-  g_mutex_lock(&self->session_lock);
-  if (!gst_pylon_src_start_locked(self)) {
-    g_mutex_unlock(&self->session_lock);
-    GST_ERROR_OBJECT(self,
-                     "Please specify a camera before attempting to set Pylon "
-                     "device properties");
-    return NULL;
-  }
+        if (property_id == PROP_0) {
+          GST_ERROR_OBJECT(
+              self,
+              "No child named \"%s\". Use \"cam\" or \"stream\"  instead.",
+              name);
+          return nullptr;
+        }
 
-  obj = gst_pylon_src_ref_child(self, property_id);
-  g_mutex_unlock(&self->session_lock);
+        UniqueGError start_error;
+        gboolean started = FALSE;
+        GObject* obj = nullptr;
+        {
+          ScopedGMutexLock lock(self->session_lock);
+          GError* raw_err = nullptr;
+          started = gst_pylon_src_start_locked(self, &raw_err);
+          start_error.reset(raw_err);
+          if (started) {
+            obj = gst_pylon_src_ref_child(self, property_id);
+          }
+        }
 
-  return obj;
+        if (!started) {
+          GST_ELEMENT_ERROR(
+              self, LIBRARY, FAILED, ("Failed to start camera."),
+              ("%s", start_error ? start_error->message : "Unknown error"));
+          GST_ERROR_OBJECT(
+              self,
+              "Please specify a camera before attempting to set Pylon "
+              "device properties");
+          return nullptr;
+        }
+
+        return obj;
+      });
 }
 
 static GObject* gst_pylon_src_child_proxy_get_child_by_index(

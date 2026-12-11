@@ -149,3 +149,42 @@ void GstPylonDsNvmmBufferFactory::DestroyBufferFactory() {
   /* Owned by std::shared_ptr via Pylon::Cleanup_None; must not self-delete. */
   g_assert_not_reached();
 }
+
+gboolean gst_pylon_nvmm_copy_host_to_surface(
+    NvBufSurface* surf, const void* src, size_t src_stride,
+    size_t src_width_bytes, size_t height, gpointer user_data,
+    GDestroyNotify notify, GstBuffer** out_buf, GError** err) {
+  if (!surf || !src || !out_buf) {
+    if (notify && user_data) {
+      notify(user_data);
+    }
+    g_set_error(err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
+                "Invalid arguments for NVMM surface copy");
+    return FALSE;
+  }
+
+  cudaError_t cuda_err = cudaMemcpy2D(
+      surf->surfaceList[0].mappedAddr.addr[0], surf->surfaceList[0].pitch, src,
+      src_stride, src_width_bytes, height, cudaMemcpyDefault);
+  if (cuda_err != cudaSuccess) {
+    if (notify && user_data) {
+      notify(user_data);
+    }
+    g_set_error(err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
+                "Error copying memory to device: %s",
+                cudaGetErrorString(cuda_err));
+    return FALSE;
+  }
+  NvBufSurfaceSyncForDevice(surf, 0, 0);
+
+  *out_buf =
+      gst_buffer_new_wrapped_full(GST_MEMORY_FLAG_READONLY, surf, sizeof(*surf),
+                                  0, sizeof(*surf), user_data, notify);
+  if (!*out_buf) {
+    g_set_error(err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
+                "Failed to wrap NVMM surface in GstBuffer");
+    return FALSE;
+  }
+
+  return TRUE;
+}

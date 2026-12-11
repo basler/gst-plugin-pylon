@@ -33,6 +33,7 @@
 #define _GST_PYLON_CAPTURE_HELPERS_H_
 
 #include <gst/gst.h>
+#include <gst/pylon/gstpylonglibraii.h>
 #include <gst/pylon/gstpylonincludes.h>
 #include <gst/video/video.h>
 
@@ -51,11 +52,8 @@ inline bool gst_pylon_is_packed_mono(Pylon::EPixelType px_type) {
 /* Lazily allocate or reconfigure an unbounded GstBufferPool for copy,
  * decompression, unpack, and repack paths so large frames reuse pages instead
  * of hitting mmap/munmap + page-zeroing on every frame. */
-GstBuffer* gst_pylon_acquire_pooled_buffer(GstBufferPool** pool,
-                                           gsize* pool_size, gsize size,
+GstBuffer* gst_pylon_acquire_pooled_buffer(DynamicBufferPool& pool, gsize size,
                                            GError** err);
-
-void gst_pylon_release_buffer_pool(GstBufferPool** pool, gsize* pool_size);
 
 /* Validate Basler Compression Beyond CompressionInfo_t before decompression. */
 gboolean gst_pylon_validate_compression_info(
@@ -64,8 +62,8 @@ gboolean gst_pylon_validate_compression_info(
 /* Unpack bit-packed monochrome (Mono10p / Mono12p / Mono12Packed) into an
  * LSB-aligned GRAY16_LE buffer using Pylon::CImageFormatConverter. */
 gboolean gst_pylon_unpack_packed_mono(Pylon::CImageFormatConverter& unpacker,
-                                      GstBufferPool** pool, gsize* pool_size,
-                                      const void* src, size_t src_size,
+                                      DynamicBufferPool& pool, const void* src,
+                                      size_t src_size,
                                       Pylon::EPixelType px_type, uint32_t width,
                                       uint32_t height, size_t src_stride,
                                       GstBuffer** out, GError** err);
@@ -74,7 +72,7 @@ gboolean gst_pylon_unpack_packed_mono(Pylon::CImageFormatConverter& unpacker,
  * format. If the camera pads rows, repack into a tightly packed buffer. */
 GstBuffer* gst_pylon_repack_padded_buffer(const GstVideoInfo* vi,
                                           gboolean downstream_video_meta,
-                                          GstBufferPool** pool,
-                                          gsize* pool_size, GstBuffer* buf);
+                                          DynamicBufferPool& pool,
+                                          GstBuffer* buf);
 
 #endif

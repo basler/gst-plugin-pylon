@@ -35,65 +35,148 @@
 #endif
 
 #ifdef NVMM_ENABLED
-#  include "cuda_runtime.h"
 #  include "gstpylondsnvmmbufferfactory.h"
 #endif
 
-#include "gst/pylon/gstpyloncache.h"
 #include "gst/pylon/gstpylondebug.h"
-#include "gst/pylon/gstpylonformatmapping.h"
+#include "gst/pylon/gstpylonglibraii.h"
 #include "gst/pylon/gstpylonincludes.h"
 #include "gst/pylon/gstpylonmetaprivate.h"
-#include "gst/pylon/gstpylonobject.h"
 #include "gstpyloncapturehelpers.h"
-#include "gstpylondisconnecthandler.h"
+#include "gstpyloncapturepipeline.h"
 #include "gstpylongendc.h"
-#include "gstpylonimagehandler.h"
-#include "gstpyloninspect.h"
-#include "gstpylonschema.h"
-#include "gstpylonsession.h"
-#include "gstpylonsysmembufferfactory.h"
+#include "gstpylonpolicy.h"
 
+#include <algorithm>
 #include <exception>
-#include <map>
 #include <memory>
-#include <set>
+#include <string>
+#include <utility>
 #include <vector>
 
-namespace {
+CapturePipeline::CapturePipeline(GstElement* element,
+                                 std::shared_ptr<GstPylonRuntime> rt)
+    : runtime(std::move(rt)), gstpylonsrc(element) {}
 
-using ScopedGstBuffer = std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)>;
+CapturePipeline::~CapturePipeline() { Reset(); }
 
-class ScopedGstBufferMap {
- public:
-  ScopedGstBufferMap(GstBuffer* buf, GstMapFlags flags)
-      : buf_(buf),
-        mapped_(buf != nullptr && gst_buffer_map(buf, &info_, flags)) {}
+void CapturePipeline::ConfigureBuffers(
+    std::shared_ptr<GstPylonBufferFactory> factory,
+    GstPylonMemoryTypeEnum memory_type) {
+  buffer_factory = std::move(factory);
+  mem_type = memory_type;
+  buffer_context =
+      std::make_shared<GstPylonBufferContext>(runtime, buffer_factory);
+}
 
-  ~ScopedGstBufferMap() { Unmap(); }
+GstPylonBufferFactory* CapturePipeline::BufferFactory() const {
+  return buffer_factory.get();
+}
 
-  ScopedGstBufferMap(const ScopedGstBufferMap&) = delete;
-  ScopedGstBufferMap& operator=(const ScopedGstBufferMap&) = delete;
+void CapturePipeline::RefreshDecompressor(
+    Pylon::CBaslerUniversalInstantCamera& camera) {
+  compression_active = false;
+  try {
+    GenApi::INodeMap& nodemap = camera.GetNodeMap();
+    const Pylon::ECompressionMode mode =
+        Pylon::CImageDecompressor::GetCompressionMode(nodemap);
+    if (mode != Pylon::CompressionMode_Off) {
+      decompressor.SetCompressionDescriptor(nodemap);
+      compression_active = true;
+      GST_INFO_OBJECT(gstpylonsrc,
+                      "Initialized Pylon CImageDecompressor (mode=%d)",
+                      static_cast<int>(mode));
+    } else {
+      decompressor.ResetCompressionDescriptor();
+    }
+  } catch (const GenICam::GenericException& e) {
+    /* Cameras without Compression Beyond support or disabled descriptors */
+    GST_DEBUG_OBJECT(gstpylonsrc, "Compression Beyond not active: %s",
+                     e.GetDescription());
+    decompressor.ResetCompressionDescriptor();
+    compression_active = false;
+  }
+}
 
-  bool IsMapped() const { return mapped_; }
-  GstMapInfo& Info() { return info_; }
+Pylon::EGrabStrategy CapturePipeline::PrepareForStart(
+    Pylon::CBaslerUniversalInstantCamera& camera) {
+  RefreshDecompressor(camera);
 
-  void Unmap() {
-    if (mapped_) {
-      gst_buffer_unmap(buf_, &info_);
-      mapped_ = false;
+  /* A frame queue needs every frame from pylon, in order */
+  const size_t max_pending_frames = image_handler.GetMaxPendingFrames();
+  const Pylon::EGrabStrategy strategy =
+      max_pending_frames > 1 ? Pylon::GrabStrategy_OneByOne
+                             : Pylon::GrabStrategy_LatestImageOnly;
+
+  /* Pending frames hold pylon grab buffers */
+  if (max_pending_frames > 1 && camera.MaxNumBuffer.IsReadable()) {
+    const gint64 max_num_buffer = camera.MaxNumBuffer.GetValue();
+    if (static_cast<gint64>(max_pending_frames) >= max_num_buffer) {
+      GST_WARNING_OBJECT(
+          gstpylonsrc,
+          "max-pending-frames (%" G_GSIZE_FORMAT
+          ") should be well below stream::MaxNumBuffer (%" G_GINT64_FORMAT ")",
+          static_cast<gsize>(max_pending_frames), max_num_buffer);
     }
   }
 
- private:
-  GstBuffer* buf_ = nullptr;
-  GstMapInfo info_{};
-  bool mapped_ = false;
-};
+  /* Keep buffers in reserve for the grab engine and the pending frame queue.
+   * With max_pending_frames=1 this leaves 2 buffers (1 active + 1 queued). */
+  int limit = INT_MAX;
+  if (camera.MaxNumBuffer.IsReadable()) {
+    const gint64 reserve = static_cast<gint64>(max_pending_frames) + 1;
+    limit = static_cast<int>(
+        (std::max)(gint64{1}, camera.MaxNumBuffer.GetValue() - reserve));
+  }
+  max_in_flight.store(limit, std::memory_order_relaxed);
 
-}  // namespace
+  return strategy;
+}
 
-GstPylonBufferRef* GstPylonSession::NewBufferRef(
+void CapturePipeline::Stop() { copy_pool.Reset(); }
+
+void CapturePipeline::Reset() {
+  copy_pool.Reset();
+  decompressor.ResetCompressionDescriptor();
+  compression_active = false;
+  decomp_scratch_buf.clear();
+}
+
+void CapturePipeline::Interrupt() { image_handler.InterruptWaitForImage(); }
+
+void CapturePipeline::ClearInterrupt() { image_handler.ClearInterrupt(); }
+
+bool CapturePipeline::IsInterrupted() const {
+  return image_handler.IsInterrupted();
+}
+
+bool CapturePipeline::WaitInterruptible(uint32_t timeout_ms) {
+  return image_handler.WaitInterruptible(timeout_ms);
+}
+
+void CapturePipeline::ResetForReconnect() { image_handler.ResetForReconnect(); }
+
+void CapturePipeline::SetClockCallback(GstPylonImageHandler::ClockCallback cb) {
+  image_handler.SetClockCallback(std::move(cb));
+}
+
+void CapturePipeline::SetMaxPendingFrames(size_t max_pending_frames) {
+  image_handler.SetMaxPendingFrames(max_pending_frames);
+}
+
+void CapturePipeline::SetGrabTimeout(guint timeout_ms) {
+  grab_timeout_ms.store(timeout_ms, std::memory_order_relaxed);
+}
+
+GstPylonImageHandler& CapturePipeline::ImageHandler() { return image_handler; }
+
+#ifdef GST_PYLON_ENABLE_TEST_HOOKS
+void CapturePipeline::TestFailNextGrabs(int count) {
+  test_fail_next_grabs.store(count, std::memory_order_relaxed);
+}
+#endif
+
+GstPylonBufferRef* CapturePipeline::NewBufferRef(
     Pylon::CBaslerUniversalGrabResultPtr&& grab) {
   if (!buffer_context) {
     buffer_context =
@@ -103,7 +186,7 @@ GstPylonBufferRef* GstPylonSession::NewBufferRef(
   return new GstPylonBufferRef{buffer_context, std::move(grab)};
 }
 
-void GstPylonSession::AddResultMeta(
+void CapturePipeline::AddResultMeta(
     GstBuffer* buf, Pylon::CBaslerUniversalGrabResultPtr& grab_result_ptr,
     gsize override_stride) {
   g_return_if_fail(buf);
@@ -135,17 +218,18 @@ static void gst_pylon_post_capture_error_message(
   gst_element_post_message(elem, gst_message_new_element(GST_OBJECT(elem), s));
 }
 
-gboolean GstPylonSession::UnpackPackedMono(const void* src, size_t src_size,
+gboolean CapturePipeline::UnpackPackedMono(const void* src, size_t src_size,
                                            Pylon::EPixelType px_type,
                                            uint32_t width, uint32_t height,
                                            size_t src_stride, GstBuffer** out,
                                            GError** err) {
-  return gst_pylon_unpack_packed_mono(mono_unpacker, &copy_pool,
-                                      &copy_pool_size, src, src_size, px_type,
-                                      width, height, src_stride, out, err);
+  return gst_pylon_unpack_packed_mono(mono_unpacker, copy_pool, src, src_size,
+                                      px_type, width, height, src_stride, out,
+                                      err);
 }
 
-gboolean GstPylonSession::CaptureCompressed(
+gboolean CapturePipeline::CaptureCompressed(
+    Pylon::CBaslerUniversalInstantCamera& camera,
     Pylon::CBaslerUniversalGrabResultPtr& grab_result,
     const Pylon::CompressionInfo_t& comp_info, GstBuffer** buf, GError** err) {
   if (!gst_pylon_validate_compression_info(comp_info, err)) {
@@ -156,7 +240,7 @@ gboolean GstPylonSession::CaptureCompressed(
 
   try {
     if (!decompressor.HasCompressionDescriptor()) {
-      decompressor.SetCompressionDescriptor(camera->GetNodeMap());
+      decompressor.SetCompressionDescriptor(camera.GetNodeMap());
       compression_active = true;
     }
 
@@ -185,23 +269,15 @@ gboolean GstPylonSession::CaptureCompressed(
                                 Pylon::BitPerPixel(px_type)) >>
                                3;
 
-      cudaError_t cuda_err = cudaMemcpy2D(
-          surf->surfaceList[0].mappedAddr.addr[0], surf->surfaceList[0].pitch,
-          decomp_scratch_buf.data(), decomp_stride, src_width, comp_info.height,
-          cudaMemcpyDefault);
-      if (cuda_err != cudaSuccess) {
-        g_set_error(err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
-                    "Error copying decompressed memory to device");
+      auto* buffer_ref = NewBufferRef(std::move(grab_result));
+      if (!gst_pylon_nvmm_copy_host_to_surface(
+              surf, decomp_scratch_buf.data(), decomp_stride, src_width,
+              comp_info.height, buffer_ref,
+              static_cast<GDestroyNotify>(free_ptr_grab_result), buf, err)) {
         return FALSE;
       }
-      NvBufSurfaceSyncForDevice(surf, 0, 0);
 
       effective_stride = decomp_stride;
-      auto* buffer_ref = NewBufferRef(std::move(grab_result));
-      *buf = gst_buffer_new_wrapped_full(
-          GST_MEMORY_FLAG_READONLY, surf, sizeof(*surf), 0, sizeof(*surf),
-          buffer_ref, static_cast<GDestroyNotify>(free_ptr_grab_result));
-
       try {
         AddResultMeta(*buf, buffer_ref->grab_result, effective_stride);
       } catch (const Pylon::GenericException& e) {
@@ -235,9 +311,8 @@ gboolean GstPylonSession::CaptureCompressed(
       effective_stride = static_cast<gsize>(comp_info.width) * 2;
     } else {
       const gsize dst_size = comp_info.decompressedImageSize;
-      ScopedGstBuffer out_buf(gst_pylon_acquire_pooled_buffer(
-                                  &copy_pool, &copy_pool_size, dst_size, err),
-                              gst_buffer_unref);
+      UniqueGstBuffer out_buf(
+          gst_pylon_acquire_pooled_buffer(copy_pool, dst_size, err));
       if (!out_buf) {
         return FALSE;
       }
@@ -281,9 +356,11 @@ gboolean GstPylonSession::CaptureCompressed(
   return TRUE;
 }
 
-gboolean GstPylonSession::Capture(GstBuffer** buf,
+gboolean CapturePipeline::Capture(Pylon::CBaslerUniversalInstantCamera& camera,
+                                  GstBuffer** buf,
                                   GstPylonCaptureErrorEnum capture_error,
                                   GstClockTime* arrival_clock_time,
+                                  const ReconnectCallback& on_disconnect,
                                   GError** err) {
   g_return_val_if_fail(buf, FALSE);
   g_return_val_if_fail(err && *err == NULL, FALSE);
@@ -291,8 +368,8 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
   bool retry_grab = true;
   bool buffer_error = false;
   bool keep_failed_grab = false;
-  gint retry_frame_counter = 0;
-  static const gint max_frames_to_skip = 100;
+  gint retry_frame_counter = CaptureErrorDecision::ResetSkips();
+  static const gint max_frames_to_skip = CaptureErrorDecision::kDefaultMaxSkips;
   GstPylonPendingFrame pending_frame;
 
   const uint32_t timeout_ms = grab_timeout_ms.load(std::memory_order_relaxed);
@@ -310,8 +387,8 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
       return FALSE;
     }
     if (wait_result == GstPylonImageHandlerResult::disconnected) {
-      if (auto_reconnect.load(std::memory_order_relaxed)) {
-        if (TryReconnect(err)) {
+      if (on_disconnect) {
+        if (on_disconnect(err)) {
           continue;
         }
         return FALSE;
@@ -344,8 +421,12 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
             : std::string(pending_frame.grab->GetErrorDescription());
     const uint32_t error_code =
         injected_failure ? 0xE1000001u : pending_frame.grab->GetErrorCode();
-    switch (capture_error) {
-      case ENUM_KEEP:
+    const CaptureErrorDecision decision = CaptureErrorDecision::Evaluate(
+        capture_error, retry_frame_counter, max_frames_to_skip);
+    retry_frame_counter = decision.consecutive_skips;
+
+    switch (decision.action) {
+      case CaptureErrorAction::Keep:
         /* Deliver the buffer into pipeline even if pylon reports an error */
         GST_ELEMENT_WARNING(gstpylonsrc, LIBRARY, FAILED,
                             ("Capture failed. Keeping buffer."),
@@ -356,40 +437,32 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
         keep_failed_grab = true;
         retry_grab = false;
         break;
-      case ENUM_ABORT:
-        /* Signal an error to abort pipeline */
-        gst_pylon_post_capture_error_message(gstpylonsrc, "aborted",
+      case CaptureErrorAction::Skip:
+        /* Retry to capture next buffer and release current pylon buffer */
+        GST_ELEMENT_WARNING(gstpylonsrc, LIBRARY, FAILED,
+                            ("Capture failed. Skipping buffer."),
+                            ("%s", error_message.c_str()));
+        gst_pylon_post_capture_error_message(gstpylonsrc, "skipped",
                                              retry_frame_counter, error_code,
                                              error_message);
-        buffer_error = true;
+        pending_frame.grab.Release();
+        retry_grab = true;
         break;
-      case ENUM_SKIP:
-        /* Fail if max number of skipped frames is reached */
-        if (retry_frame_counter == max_frames_to_skip) {
-          error_message = "Max number of allowed buffer skips reached (" +
-                          std::to_string(max_frames_to_skip) +
+      case CaptureErrorAction::Abort:
+        if (decision.unknown_policy) {
+          error_message = "Unknown capture-error policy (" +
+                          std::to_string(static_cast<int>(capture_error)) +
                           "): " + error_message;
+        } else {
+          if (decision.max_skips_reached) {
+            error_message = "Max number of allowed buffer skips reached (" +
+                            std::to_string(max_frames_to_skip) +
+                            "): " + error_message;
+          }
           gst_pylon_post_capture_error_message(gstpylonsrc, "aborted",
                                                retry_frame_counter, error_code,
                                                error_message);
-          buffer_error = true;
-        } else {
-          /* Retry to capture next buffer and release current pylon buffer */
-          retry_frame_counter += 1;
-          GST_ELEMENT_WARNING(gstpylonsrc, LIBRARY, FAILED,
-                              ("Capture failed. Skipping buffer."),
-                              ("%s", error_message.c_str()));
-          gst_pylon_post_capture_error_message(gstpylonsrc, "skipped",
-                                               retry_frame_counter, error_code,
-                                               error_message);
-          pending_frame.grab.Release();
-          retry_grab = true;
         }
-        break;
-      default:
-        error_message = "Unknown capture-error policy (" +
-                        std::to_string(static_cast<int>(capture_error)) +
-                        "): " + error_message;
         buffer_error = true;
         break;
     }
@@ -428,7 +501,7 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
   }
 
   if (is_compressed) {
-    return CaptureCompressed(pending_frame.grab, comp_info, buf, err);
+    return CaptureCompressed(camera, pending_frame.grab, comp_info, buf, err);
   }
 
   gsize effective_stride = 0;
@@ -456,22 +529,15 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
     const size_t src_width = (src_width_pix * src_bit_per_pix) >> 3;
     const size_t src_stride = resolved.stride > 0 ? resolved.stride : src_width;
 
-    cudaError_t cuda_err =
-        cudaMemcpy2D(surf->surfaceList[0].mappedAddr.addr[0],
-                     surf->surfaceList[0].pitch, resolved.data, src_stride,
-                     src_width, resolved.height, cudaMemcpyDefault);
-    if (cuda_err != cudaSuccess) {
-      g_set_error(err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
-                  "Error copying memory to device");
+    wrapped_ref = NewBufferRef(std::move(pending_frame.grab));
+    if (!gst_pylon_nvmm_copy_host_to_surface(
+            surf, resolved.data, src_stride, src_width, resolved.height,
+            wrapped_ref, static_cast<GDestroyNotify>(free_ptr_grab_result), buf,
+            err)) {
       return FALSE;
     }
-    NvBufSurfaceSyncForDevice(surf, 0, 0);
 
     effective_stride = src_stride;
-    wrapped_ref = NewBufferRef(std::move(pending_frame.grab));
-    *buf = gst_buffer_new_wrapped_full(
-        GST_MEMORY_FLAG_READONLY, surf, sizeof(*surf), 0, sizeof(*surf),
-        wrapped_ref, static_cast<GDestroyNotify>(free_ptr_grab_result));
   } else {
 #endif
     const Pylon::EPixelType px_type = resolved.pixel_type;
@@ -513,8 +579,8 @@ gboolean GstPylonSession::Capture(GstBuffer** buf,
                          "Downstream holds %d pylon buffers (limit %d); "
                          "copying frame to avoid starving the camera",
                          current_in_flight, max_in_flight.load());
-      GstBuffer* copy = gst_pylon_acquire_pooled_buffer(
-          &copy_pool, &copy_pool_size, buffer_size, err);
+      GstBuffer* copy =
+          gst_pylon_acquire_pooled_buffer(copy_pool, buffer_size, err);
       if (!copy) {
         return FALSE;
       }

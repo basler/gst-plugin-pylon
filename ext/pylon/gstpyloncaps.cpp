@@ -35,7 +35,6 @@
 #endif
 
 #ifdef NVMM_ENABLED
-#  include "cuda_runtime.h"
 #  include "gstpylondsnvmmbufferfactory.h"
 #endif
 
@@ -525,22 +524,20 @@ gboolean GstPylonSession::SetConfiguration(const GstCaps* conf, GError** err) {
 #ifdef NVMM_ENABLED
     GstCapsFeatures* features = gst_caps_get_features(conf, 0);
     if (gst_caps_features_contains(features, "memory:NVMM")) {
-      buffer_factory = std::make_shared<GstPylonDsNvmmBufferFactory>(
+      auto factory = std::make_shared<GstPylonDsNvmmBufferFactory>(
           nvsurface_layout, gpu_id);
-
-      buffer_factory->SetConfig(conf);
-      mem_type = MEM_NVMM;
+      factory->SetConfig(conf);
+      capture_pipeline.ConfigureBuffers(std::move(factory), MEM_NVMM);
     } else {
 #endif
-      buffer_factory = std::make_shared<GstPylonSysMemBufferFactory>();
-      mem_type = MEM_SYSMEM;
+      capture_pipeline.ConfigureBuffers(
+          std::make_shared<GstPylonSysMemBufferFactory>(), MEM_SYSMEM);
 #ifdef NVMM_ENABLED
     }
 #endif
 
-    buffer_context =
-        std::make_shared<GstPylonBufferContext>(runtime, buffer_factory);
-    camera->SetBufferFactory(buffer_factory.get(), Pylon::Cleanup_None);
+    camera->SetBufferFactory(capture_pipeline.BufferFactory(),
+                             Pylon::Cleanup_None);
 
     if (negotiated_caps != conf) {
       if (negotiated_caps) {

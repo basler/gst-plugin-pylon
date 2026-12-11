@@ -57,4 +57,14 @@ class GstPylonDsNvmmBufferFactory : public GstPylonBufferFactory {
   NvBufSurfaceAllocateParams create_params;
 };
 
+/* Copy host image rows into a mapped NvBufSurface, sync for device, and wrap
+ * the surface in a read-only GstBuffer owned by user_data/notify. Takes
+ * ownership of user_data and invokes notify(user_data) on failure. */
+gboolean gst_pylon_nvmm_copy_host_to_surface(NvBufSurface *surf,
+                                             const void *src, size_t src_stride,
+                                             size_t src_width_bytes,
+                                             size_t height, gpointer user_data,
+                                             GDestroyNotify notify,
+                                             GstBuffer **out_buf, GError **err);
+
 #endif

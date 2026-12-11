@@ -73,8 +73,7 @@ int test_is_packed_mono() {
 
 int test_unpack_mono10p_and_padding() {
   Pylon::CImageFormatConverter unpacker;
-  GstBufferPool* pool = nullptr;
-  gsize pool_size = 0;
+  DynamicBufferPool pool;
 
   const uint32_t width = 4;
   const uint32_t height = 2;
@@ -88,7 +87,7 @@ int test_unpack_mono10p_and_padding() {
 
   GstBuffer* out = nullptr;
   GError* err = nullptr;
-  CHECK(gst_pylon_unpack_packed_mono(unpacker, &pool, &pool_size, packed.data(),
+  CHECK(gst_pylon_unpack_packed_mono(unpacker, pool, packed.data(),
                                      packed.size(), Pylon::PixelType_Mono10p,
                                      width, height, stride, &out, &err),
         "Mono10p unpack succeeded");
@@ -107,28 +106,27 @@ int test_unpack_mono10p_and_padding() {
 
   /* Error paths */
   out = nullptr;
-  CHECK(!gst_pylon_unpack_packed_mono(unpacker, &pool, &pool_size, nullptr, 16,
+  CHECK(!gst_pylon_unpack_packed_mono(unpacker, pool, nullptr, 16,
                                       Pylon::PixelType_Mono10p, width, height,
                                       stride, &out, &err),
         "null src rejected");
   CHECK(err != nullptr, "error set for null src");
   g_clear_error(&err);
 
-  CHECK(!gst_pylon_unpack_packed_mono(
-            unpacker, &pool, &pool_size, packed.data(), packed.size(),
-            Pylon::PixelType_Mono8, width, height, stride, &out, &err),
+  CHECK(!gst_pylon_unpack_packed_mono(unpacker, pool, packed.data(),
+                                      packed.size(), Pylon::PixelType_Mono8,
+                                      width, height, stride, &out, &err),
         "non-packed Mono8 rejected");
   CHECK(err != nullptr, "error set for non-packed Mono8");
   g_clear_error(&err);
 
-  gst_pylon_release_buffer_pool(&pool, &pool_size);
+  pool.Reset();
   return 0;
 }
 
 int test_unpack_mono12p_and_mono12packed() {
   Pylon::CImageFormatConverter unpacker;
-  GstBufferPool* pool = nullptr;
-  gsize pool_size = 0;
+  DynamicBufferPool pool;
 
   const uint32_t width = 4;
   const uint32_t height = 2;
@@ -145,9 +143,9 @@ int test_unpack_mono12p_and_mono12packed() {
 
     GstBuffer* out = nullptr;
     GError* err = nullptr;
-    CHECK(gst_pylon_unpack_packed_mono(
-              unpacker, &pool, &pool_size, packed.data(), packed.size(),
-              Pylon::PixelType_Mono12p, width, height, stride, &out, &err),
+    CHECK(gst_pylon_unpack_packed_mono(unpacker, pool, packed.data(),
+                                       packed.size(), Pylon::PixelType_Mono12p,
+                                       width, height, stride, &out, &err),
           "Mono12p unpack succeeded");
     CHECK(err == nullptr && out != nullptr, "Mono12p output valid");
 
@@ -173,7 +171,7 @@ int test_unpack_mono12p_and_mono12packed() {
     GstBuffer* out = nullptr;
     GError* err = nullptr;
     CHECK(gst_pylon_unpack_packed_mono(
-              unpacker, &pool, &pool_size, packed.data(), packed.size(),
+              unpacker, pool, packed.data(), packed.size(),
               Pylon::PixelType_Mono12packed, width, height, stride, &out, &err),
           "Mono12packed unpack succeeded");
     CHECK(err == nullptr && out != nullptr, "Mono12packed output valid");
@@ -188,7 +186,7 @@ int test_unpack_mono12p_and_mono12packed() {
     gst_buffer_unref(out);
   }
 
-  gst_pylon_release_buffer_pool(&pool, &pool_size);
+  pool.Reset();
   return 0;
 }
 
@@ -198,8 +196,7 @@ int test_repack_padded_buffer() {
   CHECK(gst_video_info_set_format(&vi, GST_VIDEO_FORMAT_GRAY8, 6, 4),
         "init GRAY8 6x4 video info");
 
-  GstBufferPool* pool = nullptr;
-  gsize pool_size = 0;
+  DynamicBufferPool pool;
 
   /* Build a padded 6x4 GRAY8 buffer with stride=12.
    * Note: GStreamer aligns GRAY8 plane stride to 4 bytes (width=6 -> stride=8).
@@ -229,8 +226,7 @@ int test_repack_padded_buffer() {
   /* 1. Downstream supports GstVideoMeta -> zero-copy passthrough */
   {
     GstBuffer* in = make_padded();
-    GstBuffer* out =
-        gst_pylon_repack_padded_buffer(&vi, TRUE, &pool, &pool_size, in);
+    GstBuffer* out = gst_pylon_repack_padded_buffer(&vi, TRUE, pool, in);
     CHECK(out == in, "downstream_video_meta=TRUE keeps original buffer");
     CHECK(gst_buffer_get_pylon_meta(out)->stride == padded_stride,
           "stride unchanged on passthrough");
@@ -240,8 +236,7 @@ int test_repack_padded_buffer() {
   /* 2. Downstream lacks GstVideoMeta -> repacked to tight stride */
   {
     GstBuffer* in = make_padded();
-    GstBuffer* out =
-        gst_pylon_repack_padded_buffer(&vi, FALSE, &pool, &pool_size, in);
+    GstBuffer* out = gst_pylon_repack_padded_buffer(&vi, FALSE, pool, in);
     CHECK(out != in, "downstream_video_meta=FALSE repacks padded buffer");
     CHECK(gst_buffer_get_size(out) == tight_stride * 4,
           "repacked buffer has tight size");
@@ -274,8 +269,7 @@ int test_repack_padded_buffer() {
     auto* meta = reinterpret_cast<GstPylonMeta*>(
         gst_buffer_add_meta(tight, GST_PYLON_META_INFO, nullptr));
     meta->stride = tight_stride;
-    GstBuffer* out =
-        gst_pylon_repack_padded_buffer(&vi, FALSE, &pool, &pool_size, tight);
+    GstBuffer* out = gst_pylon_repack_padded_buffer(&vi, FALSE, pool, tight);
     CHECK(out == tight, "already-tight buffer is not copied");
     gst_buffer_unref(out);
   }
@@ -286,13 +280,12 @@ int test_repack_padded_buffer() {
     auto* meta = reinterpret_cast<GstPylonMeta*>(
         gst_buffer_add_meta(tiny, GST_PYLON_META_INFO, nullptr));
     meta->stride = padded_stride;
-    GstBuffer* out =
-        gst_pylon_repack_padded_buffer(&vi, FALSE, &pool, &pool_size, tiny);
+    GstBuffer* out = gst_pylon_repack_padded_buffer(&vi, FALSE, pool, tiny);
     CHECK(out == tiny, "truncated buffer returns safely");
     gst_buffer_unref(out);
   }
 
-  gst_pylon_release_buffer_pool(&pool, &pool_size);
+  pool.Reset();
   return 0;
 }
 
@@ -323,17 +316,15 @@ int test_compression_info_validation() {
 }
 
 int test_pooled_buffer_reuse() {
-  GstBufferPool* pool = nullptr;
-  gsize pool_size = 0;
+  DynamicBufferPool pool;
   GError* err = nullptr;
 
-  CHECK(gst_pylon_acquire_pooled_buffer(&pool, &pool_size, 0, &err) == nullptr,
+  CHECK(gst_pylon_acquire_pooled_buffer(pool, 0, &err) == nullptr,
         "zero size rejected");
   CHECK(err != nullptr, "error set for zero size");
   g_clear_error(&err);
 
-  GstBuffer* b1 =
-      gst_pylon_acquire_pooled_buffer(&pool, &pool_size, 4096, &err);
+  GstBuffer* b1 = gst_pylon_acquire_pooled_buffer(pool, 4096, &err);
   CHECK(b1 != nullptr && err == nullptr, "first pooled buffer acquired");
   GstMapInfo m1;
   CHECK(gst_buffer_map(b1, &m1, GST_MAP_READ), "map b1");
@@ -341,8 +332,7 @@ int test_pooled_buffer_reuse() {
   gst_buffer_unmap(b1, &m1);
   gst_buffer_unref(b1);
 
-  GstBuffer* b2 =
-      gst_pylon_acquire_pooled_buffer(&pool, &pool_size, 4096, &err);
+  GstBuffer* b2 = gst_pylon_acquire_pooled_buffer(pool, 4096, &err);
   CHECK(b2 != nullptr && err == nullptr, "second pooled buffer acquired");
   GstMapInfo m2;
   CHECK(gst_buffer_map(b2, &m2, GST_MAP_READ), "map b2");
@@ -352,14 +342,15 @@ int test_pooled_buffer_reuse() {
   gst_buffer_unref(b2);
 
   /* Resize reconfigures pool cleanly */
-  GstBuffer* b3 =
-      gst_pylon_acquire_pooled_buffer(&pool, &pool_size, 8192, &err);
-  CHECK(b3 != nullptr && gst_buffer_get_size(b3) == 8192 && pool_size == 8192,
+  GstBuffer* b3 = gst_pylon_acquire_pooled_buffer(pool, 8192, &err);
+  CHECK(b3 != nullptr && gst_buffer_get_size(b3) == 8192 &&
+            pool.BufferSize() == 8192,
         "resized pooled buffer has new size");
   gst_buffer_unref(b3);
 
-  gst_pylon_release_buffer_pool(&pool, &pool_size);
-  CHECK(pool == nullptr && pool_size == 0, "pool released cleanly");
+  pool.Reset();
+  CHECK(pool.Get() == nullptr && pool.BufferSize() == 0,
+        "pool released cleanly");
   return 0;
 }
 

@@ -1,4 +1,4 @@
-dependencies = [gstpylon_dep]
+dependencies = [gstpylon_internal_dep]
 plugin_inc = [configinc]
 cpp_args = [gst_plugin_pylon_args]
 if get_option('test-hooks')
@@ -30,6 +30,7 @@ pylon_sources = [
   'gstpyloninspect.cpp',
   'gstpylonnvmmcolor.cpp',
   'gstpylonplugin.cpp',
+  'gstpylonpolicy.cpp',
   'gstpylonruntime.cpp',
   'gstpylonschema.cpp',
   'gstpylonsession.cpp',
