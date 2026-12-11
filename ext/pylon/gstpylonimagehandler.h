@@ -70,9 +70,6 @@ class GstPylonImageHandler : public Pylon::CBaslerUniversalImageEventHandler {
 
   GstPylonImageHandlerResult WaitForImage(GstPylonPendingFrame& out_frame,
                                           uint32_t timeout_ms = 0);
-  GstPylonImageHandlerResult WaitForImage(
-      Pylon::CBaslerUniversalGrabResultPtr** grab_result,
-      uint32_t timeout_ms = 0);
 
   /* Waits up to timeout_ms, returning false immediately if interrupted. */
   bool WaitInterruptible(uint32_t timeout_ms);

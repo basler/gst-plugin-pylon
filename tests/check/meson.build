@@ -118,15 +118,27 @@ unit_env.set('GST_PLUGIN_PATH_1_0', '')
 unit_env.set('GST_REGISTRY_1_0', meson.current_build_dir() / 'unit.registry')
 test('generic_nvmmcolor', nvmmcolor_test, timeout: 30, env: unit_env)
 
+# Pylon-free policy helpers (FixateCaps, CaptureErrorDecision, ScanPfsRateFields)
+policy_test = executable(
+  'generic_policy',
+  'generic/policy.cpp',
+  '../../ext/pylon/gstpylonpolicy.cpp',
+  include_directories: [
+    configinc,
+    include_directories('../../gst-libs', '../../ext/pylon'),
+  ],
+  dependencies: [gst_dep],
+  cpp_args: ['-DHAVE_CONFIG_H=1'],
+)
+test('generic_policy', policy_test, timeout: 30, env: unit_env)
+
 # Declarative Gen2 feature prior unit test (no camera required)
 featureprior_test = executable(
   'generic_featureprior',
   'generic/featureprior.cpp',
-  '../../gst-libs/gst/pylon/gstpylonfeatureprior.cpp',
-  '../../gst-libs/gst/pylon/gstpylondebug.cpp',
   include_directories: [configinc, include_directories('../../gst-libs')],
   build_rpath: pylon_rpath,
-  dependencies: [gst_dep, pylon_dep],
+  dependencies: [gst_dep, gstpylon_internal_dep, pylon_dep],
   cpp_args: ['-DHAVE_CONFIG_H=1'],
 )
 test('generic_featureprior', featureprior_test, timeout: 30, env: unit_env)
@@ -159,7 +171,7 @@ nodemap_test = executable(
     include_directories('../../gst-libs', '../../ext/pylon'),
   ],
   build_rpath: pylon_rpath,
-  dependencies: [gst_dep, gstpylon_dep],
+  dependencies: [gst_dep, gstpylon_internal_dep],
   cpp_args: ['-DHAVE_CONFIG_H=1'],
 )
 test('generic_nodemap', nodemap_test, timeout: 30, env: unit_env)

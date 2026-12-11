@@ -39,6 +39,7 @@
 #include "gstpylondeviceprovider.h"
 #include "gstpylonruntime.h"
 #include "gstpylonsrc.h"
+#include "gstpylontypes.h"
 
 #include <gst/pylon/gstpylonincludes.h>
 #include <gst/video/video.h>
@@ -122,16 +123,6 @@ static void gst_pylon_device_init(GstPylonDevice* self) {
 }
 
 // clang-format off
-#if GST_CHECK_VERSION(1, 24, 0)
-#  define GST_PYLON_BAYER_FORMATS \
-    "rggb, bggr, gbrg, grbg, " \
-    "rggb10le, bggr10le, gbrg10le, grbg10le, " \
-    "rggb12le, bggr12le, gbrg12le, grbg12le, " \
-    "rggb16le, bggr16le, gbrg16le, grbg16le"
-#else
-#  define GST_PYLON_BAYER_FORMATS "rggb, bggr, gbrg, grbg"
-#endif
-
 static GstStaticCaps pylon_device_template_caps = GST_STATIC_CAPS(
     GST_VIDEO_CAPS_MAKE("{ GRAY8, GRAY16_LE, RGB, BGR, YUY2, UYVY }") ";"
     "video/x-bayer, format = (string) { " GST_PYLON_BAYER_FORMATS " }, "

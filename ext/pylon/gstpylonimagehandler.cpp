@@ -137,19 +137,6 @@ GstPylonImageHandlerResult GstPylonImageHandler::WaitForImage(
   }
 }
 
-GstPylonImageHandlerResult GstPylonImageHandler::WaitForImage(
-    Pylon::CBaslerUniversalGrabResultPtr** grab_result, uint32_t timeout_ms) {
-  GstPylonPendingFrame frame;
-  const GstPylonImageHandlerResult res = WaitForImage(frame, timeout_ms);
-  if (res == GstPylonImageHandlerResult::ok) {
-    *grab_result =
-        new Pylon::CBaslerUniversalGrabResultPtr(std::move(frame.grab));
-  } else {
-    *grab_result = NULL;
-  }
-  return res;
-}
-
 bool GstPylonImageHandler::WaitInterruptible(uint32_t timeout_ms) {
   std::unique_lock<std::mutex> mutex_lock(this->grab_result_mutex);
   const bool interrupted = this->grab_result_cv.wait_for(

@@ -35,8 +35,50 @@
 #include "gst/pylon/gstpylonformatmapping.h"
 
 #include <glib.h>
+#include <gst/gstversion.h>
 
+#include <string>
 #include <string_view>
+
+// clang-format off
+#if GST_CHECK_VERSION(1, 24, 0)
+#  define GST_PYLON_BAYER_FORMATS \
+    "rggb, bggr, gbrg, grbg, " \
+    "rggb10le, bggr10le, gbrg10le, grbg10le, " \
+    "rggb12le, bggr12le, gbrg12le, grbg12le, " \
+    "rggb16le, bggr16le, gbrg16le, grbg16le"
+#else
+#  define GST_PYLON_BAYER_FORMATS "rggb, bggr, gbrg, grbg"
+#endif
+// clang-format on
+
+struct DeviceSelector {
+  std::string user_name;
+  std::string serial_number;
+  int index = -1;
+
+  bool operator==(const DeviceSelector& other) const {
+    return user_name == other.user_name &&
+           serial_number == other.serial_number && index == other.index;
+  }
+  bool operator!=(const DeviceSelector& other) const {
+    return !(*this == other);
+  }
+};
+
+struct SessionConfig {
+  std::string user_set;
+  std::string pfs_location;
+  bool enable_correction = true;
+
+  bool operator==(const SessionConfig& other) const {
+    return user_set == other.user_set && pfs_location == other.pfs_location &&
+           enable_correction == other.enable_correction;
+  }
+  bool operator!=(const SessionConfig& other) const {
+    return !(*this == other);
+  }
+};
 
 typedef enum {
   ENUM_KEEP = 0,

@@ -29,12 +29,13 @@ static int failures = 0;
 
 using GrabResult = Pylon::CBaslerUniversalGrabResultPtr;
 
-/* Takes the next pending frame. Returns false, with a null grab pointer, if
+/* Takes the next pending frame. Returns false, with an empty frame, if
  * no frame is pending: the blocked wait is then released by an interrupt
  * that is cleared again. */
-static bool TakeFrame(GstPylonImageHandler& handler, GrabResult** grab) {
-  auto wait = std::async(std::launch::async, [&handler, grab] {
-    return handler.WaitForImage(grab);
+static bool TakeFrame(GstPylonImageHandler& handler,
+                      GstPylonPendingFrame& frame) {
+  auto wait = std::async(std::launch::async, [&handler, &frame] {
+    return handler.WaitForImage(frame);
   });
   if (wait.wait_for(std::chrono::milliseconds(500)) ==
       std::future_status::ready) {
@@ -43,16 +44,15 @@ static bool TakeFrame(GstPylonImageHandler& handler, GrabResult** grab) {
   handler.InterruptWaitForImage();
   wait.get();
   handler.ClearInterrupt();
-  *grab = nullptr;
+  frame = GstPylonPendingFrame{};
   return false;
 }
 
 /* Number of frames that can be taken before the handler runs empty */
 static int CountPendingFrames(GstPylonImageHandler& handler) {
   int count = 0;
-  GrabResult* grab = nullptr;
-  while (TakeFrame(handler, &grab)) {
-    delete grab;
+  GstPylonPendingFrame frame;
+  while (TakeFrame(handler, frame)) {
     count++;
   }
   return count;
@@ -61,11 +61,9 @@ static int CountPendingFrames(GstPylonImageHandler& handler) {
 /* Takes the next frame and checks it is the expected grab result */
 static bool TakeFrameIs(GstPylonImageHandler& handler,
                         const GrabResult& expected) {
-  GrabResult* grab = nullptr;
-  bool same = TakeFrame(handler, &grab) && grab && grab->IsValid() &&
-              (*grab)->GetID() == expected->GetID();
-  delete grab;
-  return same;
+  GstPylonPendingFrame frame;
+  return TakeFrame(handler, frame) && frame.grab.IsValid() &&
+         frame.grab->GetID() == expected->GetID();
 }
 
 static void TestQueueWithoutCamera() {
@@ -100,12 +98,12 @@ static void TestQueueWithoutCamera() {
 
   {
     GstPylonImageHandler handler;
-    GrabResult* grab = nullptr;
+    GstPylonPendingFrame frame;
     handler.SetMaxPendingFrames(3);
     handler.OnImageGrabbed(camera, empty);
     handler.OnImageGrabbed(camera, empty);
     handler.InterruptWaitForImage();
-    CHECK(handler.WaitForImage(&grab) == GstPylonImageHandlerResult::flushing,
+    CHECK(handler.WaitForImage(frame) == GstPylonImageHandlerResult::flushing,
           "interrupt wins over queued frames");
     handler.ClearInterrupt();
     CHECK(CountPendingFrames(handler) == 0, "interrupt clears the queue");
@@ -123,18 +121,18 @@ static void TestQueueWithoutCamera() {
 
   {
     GstPylonImageHandler handler;
-    GrabResult* grab = nullptr;
+    GstPylonPendingFrame frame;
     handler.SetMaxPendingFrames(3);
     handler.OnImageGrabbed(camera, empty);
     handler.OnImageGrabbed(camera, empty);
     handler.SignalDisconnect();
     CHECK(
-        handler.WaitForImage(&grab) == GstPylonImageHandlerResult::disconnected,
+        handler.WaitForImage(frame) == GstPylonImageHandlerResult::disconnected,
         "disconnect wins over queued frames");
     handler.ResetForReconnect();
-    CHECK(handler.WaitForImage(&grab, 40) ==
+    CHECK(handler.WaitForImage(frame, 40) ==
                   GstPylonImageHandlerResult::timeout &&
-              grab == nullptr,
+              !frame.grab.IsValid(),
           "ResetForReconnect clears disconnected state and timeout triggers");
   }
 
@@ -142,10 +140,10 @@ static void TestQueueWithoutCamera() {
     /* FrameReady + empty queue must not call deque::front(); recover to Idle
      * and accept the next real frame (foundation for #153 hardening). */
     GstPylonImageHandler handler;
-    GrabResult* grab = nullptr;
+    GstPylonPendingFrame frame;
     handler.TestHookForceFrameReadyEmpty();
-    auto wait = std::async(std::launch::async, [&handler, &grab] {
-      return handler.WaitForImage(&grab);
+    auto wait = std::async(std::launch::async, [&handler, &frame] {
+      return handler.WaitForImage(frame);
     });
     /* Give the waiter time to observe empty FrameReady and block in Idle. */
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -156,9 +154,8 @@ static void TestQueueWithoutCamera() {
     CHECK(wait.wait_for(std::chrono::milliseconds(500)) ==
               std::future_status::ready,
           "new frame wakes WaitForImage after empty FrameReady recover");
-    CHECK(wait.get() == GstPylonImageHandlerResult::ok && grab != nullptr,
+    CHECK(wait.get() == GstPylonImageHandlerResult::ok,
           "WaitForImage returns the frame after empty FrameReady recover");
-    delete grab;
   }
   {
     /* WaitInterruptible returns early when interrupted from another thread. */
@@ -271,37 +268,37 @@ int main() {
 
   {
     GstPylonImageHandler handler;
-    Pylon::CBaslerUniversalGrabResultPtr* grab = nullptr;
+    GstPylonPendingFrame frame;
     handler.InterruptWaitForImage();
-    auto result = handler.WaitForImage(&grab);
+    auto result = handler.WaitForImage(frame);
     CHECK(result == GstPylonImageHandlerResult::flushing,
           "InterruptWaitForImage wakes WaitForImage as flushing");
-    CHECK(grab == nullptr, "flushing wait returns null grab pointer");
+    CHECK(!frame.grab.IsValid(), "flushing wait returns empty grab result");
   }
 
   {
     GstPylonImageHandler handler;
-    Pylon::CBaslerUniversalGrabResultPtr* grab = nullptr;
+    GstPylonPendingFrame frame;
     handler.InterruptWaitForImage();
     handler.ClearInterrupt();
     handler.SignalDisconnect();
-    auto result = handler.WaitForImage(&grab);
+    auto result = handler.WaitForImage(frame);
     CHECK(result == GstPylonImageHandlerResult::disconnected,
           "SignalDisconnect wakes WaitForImage as disconnected");
-    CHECK(grab == nullptr, "disconnect wait returns null grab pointer");
+    CHECK(!frame.grab.IsValid(), "disconnect wait returns empty grab result");
   }
 
   {
     GstPylonImageHandler handler;
-    Pylon::CBaslerUniversalGrabResultPtr* grab = nullptr;
+    GstPylonPendingFrame frame;
     handler.InterruptWaitForImage();
     /* Sticky interrupt: wait returns flushing again until ClearInterrupt */
-    auto first = handler.WaitForImage(&grab);
+    auto first = handler.WaitForImage(frame);
     CHECK(first == GstPylonImageHandlerResult::flushing,
           "interrupt is sticky before ClearInterrupt");
     handler.ClearInterrupt();
     handler.SignalDisconnect();
-    auto second = handler.WaitForImage(&grab);
+    auto second = handler.WaitForImage(frame);
     CHECK(second == GstPylonImageHandlerResult::disconnected,
           "ClearInterrupt allows a later disconnect wakeup");
   }
