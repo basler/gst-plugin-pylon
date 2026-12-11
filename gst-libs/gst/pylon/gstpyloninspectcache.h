@@ -37,7 +37,7 @@
 #include <string>
 
 /* Disk cache of full gst-inspect property blurbs keyed by schema identity. */
-class GST_PLUGIN_EXPORT GstPylonInspectCache {
+class GstPylonInspectCache {
  public:
   /* Returns a newly allocated string owned by the caller (free with g_free()),
    * or NULL if no valid cache entry exists. */

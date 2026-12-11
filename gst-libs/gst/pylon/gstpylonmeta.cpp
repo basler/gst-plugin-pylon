@@ -35,9 +35,9 @@
 #endif
 
 #include "gstpylondebug.h"
-#include "gstpylonfeaturewalker.h"
 #include "gstpylonmeta.h"
 #include "gstpylonmetaprivate.h"
+#include "gstpylonselectorutil.h"
 
 #include <gst/pylon/gstpylonincludes.h>
 #include <gst/video/video.h>
@@ -52,7 +52,7 @@ static gboolean gst_pylon_meta_transform(GstBuffer* dest, GstMeta* meta,
 static void gst_pylon_meta_add_chunk_as_meta(GstStructure* st,
                                              GenApi::INode* node,
                                              GenApi::INode* selector_node,
-                                             const guint64& selector_value);
+                                             gint64 selector_value);
 static void gst_pylon_meta_fill_result_chunks(
     GstPylonMeta* self,
     const Pylon::CBaslerUniversalGrabResultPtr& grab_result_ptr);
@@ -83,7 +83,7 @@ const GstMetaInfo* gst_pylon_meta_get_info(void) {
 static void gst_pylon_meta_add_chunk_as_meta(GstStructure* st,
                                              GenApi::INode* node,
                                              GenApi::INode* selector_node,
-                                             const guint64& selector_value) {
+                                             gint64 selector_value) {
   g_return_if_fail(st);
   g_return_if_fail(node);
 
@@ -92,11 +92,36 @@ static void gst_pylon_meta_add_chunk_as_meta(GstStructure* st,
   gchar* name = NULL;
 
   if (selector_node) {
-    Pylon::CEnumParameter selparam(selector_node);
-    selparam.SetIntValue(selector_value);
-    name = g_strdup_printf(
-        "%s-%s", node->GetName().c_str(),
-        selparam.GetEntry(selector_value)->GetSymbolic().c_str());
+    switch (selector_node->GetPrincipalInterfaceType()) {
+      case GenApi::intfIEnumeration: {
+        Pylon::CEnumParameter selparam(selector_node);
+        GenApi::IEnumEntry* entry = selparam.GetEntry(selector_value);
+        if (!entry) {
+          GST_WARNING("Chunk %s not added: selector entry %" G_GINT64_FORMAT
+                      " not found for selector %s",
+                      node->GetName().c_str(), selector_value,
+                      selector_node->GetName().c_str());
+          return;
+        }
+        selparam.SetIntValue(selector_value);
+        name = g_strdup_printf("%s-%s", node->GetName().c_str(),
+                               entry->GetSymbolic().c_str());
+        break;
+      }
+      case GenApi::intfIInteger: {
+        Pylon::CIntegerParameter selparam(selector_node);
+        selparam.SetValue(selector_value);
+        name = g_strdup_printf("%s-%" G_GINT64_FORMAT, node->GetName().c_str(),
+                               selector_value);
+        break;
+      }
+      default:
+        GST_WARNING("Chunk %s not added: unsupported selector type %d for %s",
+                    node->GetName().c_str(),
+                    selector_node->GetPrincipalInterfaceType(),
+                    selector_node->GetName().c_str());
+        return;
+    }
   } else {
     name = g_strdup(node->GetName().c_str());
   }
@@ -148,7 +173,7 @@ void gst_pylon_meta_fill_chunks_from_nodemap(GstStructure* st,
 
   for (auto& node : chunk_nodes) {
     GenApi::INode* selector_node = NULL;
-    guint64 selector_value = 0;
+    gint64 selector_value = 0;
 
     /* Only take into account valid Chunk nodes */
     auto sel_node = dynamic_cast<GenApi::ISelector*>(node);
@@ -159,15 +184,12 @@ void gst_pylon_meta_fill_chunks_from_nodemap(GstStructure* st,
 
     std::vector<std::string> enum_values;
     try {
-      enum_values = GstPylonFeatureWalker::process_selector_features(
-          node, &selector_node);
+      enum_values = gst_pylon_process_selector_features(node, &selector_node);
     } catch (const Pylon::GenericException& e) {
       GST_WARNING("Chunk %s not added: %s", node->GetName().c_str(),
                   e.GetDescription());
       continue;
     }
-
-    Pylon::CEnumParameter param(selector_node);
 
     /* If the number of selector values (stored in enum_values) is 1, leave
      * selector_node NULL, hence treating the feature as a "direct" one. */
@@ -175,11 +197,51 @@ void gst_pylon_meta_fill_chunks_from_nodemap(GstStructure* st,
       selector_node = NULL;
     }
 
+    Pylon::CEnumParameter enum_param;
+    const GenApi::EInterfaceType selector_type =
+        selector_node ? selector_node->GetPrincipalInterfaceType()
+                      : GenApi::intfIBase;
+    if (selector_node && selector_type == GenApi::intfIEnumeration) {
+      enum_param.Attach(selector_node);
+    }
+
     for (auto const& sel_pair : enum_values) {
-      if (param.IsValid()) {
-        selector_value = param.GetEntryByName(sel_pair.c_str())->GetValue();
+      if (selector_node) {
+        if (selector_type == GenApi::intfIEnumeration) {
+          GenApi::IEnumEntry* entry =
+              enum_param.IsValid() ? enum_param.GetEntryByName(sel_pair.c_str())
+                                   : nullptr;
+          if (!entry) {
+            GST_WARNING("Chunk %s-%s not added: selector entry not found",
+                        node->GetName().c_str(), sel_pair.c_str());
+            continue;
+          }
+          selector_value = entry->GetValue();
+        } else if (selector_type == GenApi::intfIInteger) {
+          gint64 parsed = 0;
+          GError* parse_err = NULL;
+          if (!g_ascii_string_to_signed(sel_pair.c_str(), 10, G_MININT64,
+                                        G_MAXINT64, &parsed, &parse_err)) {
+            GST_WARNING("Chunk %s-%s not added: invalid integer selector (%s)",
+                        node->GetName().c_str(), sel_pair.c_str(),
+                        parse_err ? parse_err->message : "parse error");
+            g_clear_error(&parse_err);
+            continue;
+          }
+          selector_value = parsed;
+        } else {
+          GST_WARNING("Chunk %s-%s not added: unsupported selector type %d",
+                      node->GetName().c_str(), sel_pair.c_str(), selector_type);
+          continue;
+        }
       }
-      gst_pylon_meta_add_chunk_as_meta(st, node, selector_node, selector_value);
+      try {
+        gst_pylon_meta_add_chunk_as_meta(st, node, selector_node,
+                                         selector_value);
+      } catch (const Pylon::GenericException& e) {
+        GST_WARNING("Chunk %s-%s not added: %s", node->GetName().c_str(),
+                    sel_pair.c_str(), e.GetDescription());
+      }
     }
   }
 }
@@ -252,6 +314,11 @@ void gst_buffer_add_pylon_meta_with_stride(
 
   GstPylonMeta* self = reinterpret_cast<GstPylonMeta*>(
       gst_buffer_add_meta(buffer, GST_PYLON_META_INFO, NULL));
+  if (!self) {
+    GST_WARNING("Failed to attach GstPylonMeta to buffer %" GST_PTR_FORMAT,
+                static_cast<gpointer>(buffer));
+    return;
+  }
 
   /* Add meta to GstPylonMeta */
   const guint64 raw_block_id = grab_result_ptr->GetBlockID();

@@ -37,10 +37,16 @@
 
 #include <string>
 
-class GST_PLUGIN_EXPORT GstPylonCache {
+class GstPylonCache {
  public:
   GstPylonCache(const std::string& name, gboolean enable_limit_probe = TRUE);
   ~GstPylonCache();
+
+  GstPylonCache(const GstPylonCache&) = delete;
+  GstPylonCache& operator=(const GstPylonCache&) = delete;
+  GstPylonCache(GstPylonCache&& other) noexcept;
+  GstPylonCache& operator=(GstPylonCache&& other) noexcept;
+
   gboolean HasNewSettings();
   gboolean IsLimitProbeEnabled() const;
 

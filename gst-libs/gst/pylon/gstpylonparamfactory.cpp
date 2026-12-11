@@ -39,29 +39,10 @@
 #include <mutex>
 #include <unordered_map>
 
-static gint64 gst_pylon_clamp_int64_default(Pylon::CIntegerParameter& param,
-                                            gint64 min_val, gint64 max_val) {
-  gint64 def = min_val;
-  if (param.IsReadable()) {
-    try {
-      def = param.GetValue();
-    } catch (const GenICam::GenericException&) {
-      def = min_val;
-    }
-  }
-  if (def < min_val) {
-    def = min_val;
-  }
-  if (def > max_val) {
-    def = max_val;
-  }
-  return def;
-}
-
-static gdouble gst_pylon_clamp_double_default(Pylon::CFloatParameter& param,
-                                              gdouble min_val,
-                                              gdouble max_val) {
-  gdouble def = min_val;
+template <typename ParamT, typename ValueT>
+static ValueT gst_pylon_clamp_default(ParamT& param, ValueT min_val,
+                                      ValueT max_val) {
+  ValueT def = min_val;
   if (param.IsReadable()) {
     try {
       def = param.GetValue();
@@ -79,31 +60,8 @@ static gdouble gst_pylon_clamp_double_default(Pylon::CFloatParameter& param,
 }
 
 GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_int64(
-    GenApi::INode* node) {
-  g_return_val_if_fail(node, NULL);
-
-  Pylon::CIntegerParameter param(node);
-  gint64 max_value = 0;
-  gint64 min_value = 0;
-  GParamFlags flags = G_PARAM_READABLE;
-
-  gst_pylon_query_feature_properties_integer(
-      schema.node_map(), node, schema.cache(), flags, min_value, max_value,
-      NULL, 0, device_profile);
-  if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
-    return NULL;
-  }
-
-  return g_param_spec_int64(
-      node->GetName(), node->GetDisplayName(), node->GetToolTip(), min_value,
-      max_value, gst_pylon_clamp_int64_default(param, min_value, max_value),
-      flags);
-}
-
-GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_selector_int64(
     GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
   g_return_val_if_fail(node, NULL);
-  g_return_val_if_fail(selector, NULL);
 
   Pylon::CIntegerParameter param(node);
   gint64 max_value = 0;
@@ -112,80 +70,50 @@ GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_selector_int64(
 
   gst_pylon_query_feature_properties_integer(
       schema.node_map(), node, schema.cache(), flags, min_value, max_value,
-      selector, selector_value, device_profile);
+      selector, selector ? static_cast<gint64>(selector_value) : 0,
+      device_profile);
   if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
     return NULL;
   }
 
-  return gst_pylon_param_spec_selector_int64(
-      schema.node_map(), node->GetName(), selector->GetName(), selector_value,
-      node->GetDisplayName(), node->GetToolTip(), min_value, max_value,
-      gst_pylon_clamp_int64_default(param, min_value, max_value), flags);
+  const gint64 def = gst_pylon_clamp_default(param, min_value, max_value);
+  if (selector) {
+    return gst_pylon_param_spec_selector_int64(
+        schema.node_map(), node->GetName(), selector->GetName(), selector_value,
+        node->GetDisplayName(), node->GetToolTip(), min_value, max_value, def,
+        flags);
+  }
+  return g_param_spec_int64(node->GetName(), node->GetDisplayName(),
+                            node->GetToolTip(), min_value, max_value, def,
+                            flags);
 }
 
 GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_bool(
-    GenApi::INode* node) {
+    GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
   g_return_val_if_fail(node, NULL);
 
   Pylon::CBooleanParameter param(node);
   GParamFlags flags = G_PARAM_READABLE;
   gst_pylon_query_feature_properties_flags(
-      schema.node_map(), node, schema.cache(), flags, NULL, 0, device_profile);
+      schema.node_map(), node, schema.cache(), flags, selector,
+      selector ? static_cast<gint64>(selector_value) : 0, device_profile);
   if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
     return NULL;
   }
   gboolean def = param.IsReadable() ? param.GetValue() : FALSE;
 
+  if (selector) {
+    return gst_pylon_param_spec_selector_boolean(
+        schema.node_map(), node->GetName(), selector->GetName(), selector_value,
+        node->GetDisplayName(), node->GetToolTip(), def, flags);
+  }
   return g_param_spec_boolean(node->GetName(), node->GetDisplayName(),
                               node->GetToolTip(), def, flags);
 }
 
-GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_selector_bool(
-    GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
-  g_return_val_if_fail(node, NULL);
-  g_return_val_if_fail(selector, NULL);
-
-  Pylon::CBooleanParameter param(node);
-  GParamFlags flags = G_PARAM_READABLE;
-  gst_pylon_query_feature_properties_flags(schema.node_map(), node,
-                                           schema.cache(), flags, selector,
-                                           selector_value, device_profile);
-  if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
-    return NULL;
-  }
-  gboolean def = param.IsReadable() ? param.GetValue() : FALSE;
-
-  return gst_pylon_param_spec_selector_boolean(
-      schema.node_map(), node->GetName(), selector->GetName(), selector_value,
-      node->GetDisplayName(), node->GetToolTip(), def, flags);
-}
-
 GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_double(
-    GenApi::INode* node) {
-  g_return_val_if_fail(node, NULL);
-
-  Pylon::CFloatParameter param(node);
-  gdouble max_value = 0;
-  gdouble min_value = 0;
-  GParamFlags flags = G_PARAM_READABLE;
-
-  gst_pylon_query_feature_properties_double(schema.node_map(), node,
-                                            schema.cache(), flags, min_value,
-                                            max_value, NULL, 0, device_profile);
-  if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
-    return NULL;
-  }
-
-  return g_param_spec_double(
-      node->GetName(), node->GetDisplayName(), node->GetToolTip(), min_value,
-      max_value, gst_pylon_clamp_double_default(param, min_value, max_value),
-      flags);
-}
-
-GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_selector_double(
     GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
   g_return_val_if_fail(node, NULL);
-  g_return_val_if_fail(selector, NULL);
 
   Pylon::CFloatParameter param(node);
   gdouble max_value = 0;
@@ -194,51 +122,45 @@ GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_selector_double(
 
   gst_pylon_query_feature_properties_double(
       schema.node_map(), node, schema.cache(), flags, min_value, max_value,
-      selector, selector_value, device_profile);
+      selector, selector ? static_cast<gint64>(selector_value) : 0,
+      device_profile);
   if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
     return NULL;
   }
 
-  return gst_pylon_param_spec_selector_double(
-      schema.node_map(), node->GetName(), selector->GetName(), selector_value,
-      node->GetDisplayName(), node->GetToolTip(), min_value, max_value,
-      gst_pylon_clamp_double_default(param, min_value, max_value), flags);
+  const gdouble def = gst_pylon_clamp_default(param, min_value, max_value);
+  if (selector) {
+    return gst_pylon_param_spec_selector_double(
+        schema.node_map(), node->GetName(), selector->GetName(), selector_value,
+        node->GetDisplayName(), node->GetToolTip(), min_value, max_value, def,
+        flags);
+  }
+  return g_param_spec_double(node->GetName(), node->GetDisplayName(),
+                             node->GetToolTip(), min_value, max_value, def,
+                             flags);
 }
 
-GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_str(GenApi::INode* node) {
+GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_str(
+    GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
   g_return_val_if_fail(node, NULL);
 
   Pylon::CStringParameter param(node);
   GParamFlags flags = G_PARAM_READABLE;
   gst_pylon_query_feature_properties_flags(
-      schema.node_map(), node, schema.cache(), flags, NULL, 0, device_profile);
+      schema.node_map(), node, schema.cache(), flags, selector,
+      selector ? static_cast<gint64>(selector_value) : 0, device_profile);
   if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
     return NULL;
   }
   std::string def = param.IsReadable() ? param.GetValue().c_str() : "";
 
+  if (selector) {
+    return gst_pylon_param_spec_selector_string(
+        schema.node_map(), node->GetName(), selector->GetName(), selector_value,
+        node->GetDisplayName(), node->GetToolTip(), def.c_str(), flags);
+  }
   return g_param_spec_string(node->GetName(), node->GetDisplayName(),
                              node->GetToolTip(), def.c_str(), flags);
-}
-
-GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_selector_str(
-    GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
-  g_return_val_if_fail(node, NULL);
-  g_return_val_if_fail(selector, NULL);
-
-  Pylon::CStringParameter param(node);
-  GParamFlags flags = G_PARAM_READABLE;
-  gst_pylon_query_feature_properties_flags(schema.node_map(), node,
-                                           schema.cache(), flags, selector,
-                                           selector_value, device_profile);
-  if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
-    return NULL;
-  }
-  std::string def = param.IsReadable() ? param.GetValue().c_str() : "";
-
-  return gst_pylon_param_spec_selector_string(
-      schema.node_map(), node->GetName(), selector->GetName(), selector_value,
-      node->GetDisplayName(), node->GetToolTip(), def.c_str(), flags);
 }
 
 GType GstPylonParamFactory::gst_pylon_make_enum_type(GenApi::INode* node) {
@@ -334,12 +256,13 @@ static gint gst_pylon_resolve_enum_default(GType enum_type,
 }
 
 GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_enum(
-    GenApi::INode* node) {
+    GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
   g_return_val_if_fail(node, NULL);
 
   GParamFlags flags = G_PARAM_READABLE;
   gst_pylon_query_feature_properties_flags(
-      schema.node_map(), node, schema.cache(), flags, NULL, 0, device_profile);
+      schema.node_map(), node, schema.cache(), flags, selector,
+      selector ? static_cast<gint64>(selector_value) : 0, device_profile);
   if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
     return NULL;
   }
@@ -348,30 +271,13 @@ GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_enum(
   GType type = gst_pylon_make_enum_type(node);
   gint def_val = gst_pylon_resolve_enum_default(type, param);
 
+  if (selector) {
+    return gst_pylon_param_spec_selector_enum(
+        schema.node_map(), node->GetName(), selector->GetName(), selector_value,
+        node->GetDisplayName(), node->GetToolTip(), type, def_val, flags);
+  }
   return g_param_spec_enum(node->GetName(), node->GetDisplayName(),
                            node->GetToolTip(), type, def_val, flags);
-}
-
-GParamSpec* GstPylonParamFactory::gst_pylon_make_spec_selector_enum(
-    GenApi::INode* node, GenApi::INode* selector, guint64 selector_value) {
-  g_return_val_if_fail(node, NULL);
-  g_return_val_if_fail(selector, NULL);
-
-  GParamFlags flags = G_PARAM_READABLE;
-  gst_pylon_query_feature_properties_flags(schema.node_map(), node,
-                                           schema.cache(), flags, selector,
-                                           selector_value, device_profile);
-  if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
-    return NULL;
-  }
-
-  Pylon::CEnumParameter param(node);
-  GType type = gst_pylon_make_enum_type(node);
-  gint def_val = gst_pylon_resolve_enum_default(type, param);
-
-  return gst_pylon_param_spec_selector_enum(
-      schema.node_map(), node->GetName(), selector->GetName(), selector_value,
-      node->GetDisplayName(), node->GetToolTip(), type, def_val, flags);
 }
 
 GParamSpec* GstPylonParamFactory::make_param(GenApi::INode* node,
@@ -384,43 +290,19 @@ GParamSpec* GstPylonParamFactory::make_param(GenApi::INode* node,
 
   switch (iface) {
     case GenApi::intfIInteger:
-      if (!selector) {
-        spec = gst_pylon_make_spec_int64(node);
-      } else {
-        spec =
-            gst_pylon_make_spec_selector_int64(node, selector, selector_value);
-      }
+      spec = gst_pylon_make_spec_int64(node, selector, selector_value);
       break;
     case GenApi::intfIBoolean:
-      if (!selector) {
-        spec = gst_pylon_make_spec_bool(node);
-      } else {
-        spec =
-            gst_pylon_make_spec_selector_bool(node, selector, selector_value);
-      }
+      spec = gst_pylon_make_spec_bool(node, selector, selector_value);
       break;
     case GenApi::intfIFloat:
-      if (!selector) {
-        spec = gst_pylon_make_spec_double(node);
-      } else {
-        spec =
-            gst_pylon_make_spec_selector_double(node, selector, selector_value);
-      }
+      spec = gst_pylon_make_spec_double(node, selector, selector_value);
       break;
     case GenApi::intfIString:
-      if (!selector) {
-        spec = gst_pylon_make_spec_str(node);
-      } else {
-        spec = gst_pylon_make_spec_selector_str(node, selector, selector_value);
-      }
+      spec = gst_pylon_make_spec_str(node, selector, selector_value);
       break;
     case GenApi::intfIEnumeration:
-      if (!selector) {
-        spec = gst_pylon_make_spec_enum(node);
-      } else {
-        spec =
-            gst_pylon_make_spec_selector_enum(node, selector, selector_value);
-      }
+      spec = gst_pylon_make_spec_enum(node, selector, selector_value);
       break;
     default:
       Pylon::String_t msg =

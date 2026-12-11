@@ -40,11 +40,15 @@
 #include "gstpylonparamspecs.h"
 #include "gstpylonratewrite.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <exception>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 
 typedef struct {
@@ -54,15 +58,28 @@ typedef struct {
   gint offsety;
 } dimension_t;
 
-typedef struct _GstPylonObjectPrivate {
+struct PylonObjectImpl {
   std::shared_ptr<Pylon::CBaslerUniversalInstantCamera> camera;
   std::shared_ptr<std::recursive_mutex> camera_mutex;
-  GenApi::INodeMap* nodemap;
-  gboolean enable_correction;
-  GstPylonRateSettings rate_settings;
-  dimension_t dimension_cache;
-  GstPylonFramerateChangedCb framerate_changed_cb;
-  gpointer framerate_changed_data;
+  GenApi::INodeMap* nodemap = nullptr;
+  gboolean enable_correction = FALSE;
+  GstPylonRateSettings rate_settings{};
+  dimension_t dimension_cache{-1, -1, -1, -1};
+  GstPylonFramerateChangedCb framerate_changed_cb = nullptr;
+  gpointer framerate_changed_data = nullptr;
+
+  PylonObjectImpl() noexcept = default;
+};
+
+static_assert(std::is_nothrow_default_constructible_v<PylonObjectImpl>,
+              "PylonObjectImpl must be nothrow default constructible for "
+              "placement-new in gst_pylon_object_init");
+static_assert(std::is_nothrow_destructible_v<PylonObjectImpl>,
+              "PylonObjectImpl must be nothrow destructible for "
+              "gst_pylon_object_finalize");
+
+typedef struct _GstPylonObjectPrivate {
+  alignas(PylonObjectImpl) unsigned char impl_storage[sizeof(PylonObjectImpl)];
 } GstPylonObjectPrivate;
 
 namespace {
@@ -88,6 +105,39 @@ class OptionalCameraLock {
   std::shared_ptr<std::recursive_mutex> mutex_;
 };
 
+class PylonFeatureName {
+ public:
+  explicit PylonFeatureName(const gchar* gst_name) {
+    if (!gst_name) {
+      cstr_ = "";
+      return;
+    }
+    const std::string_view name(gst_name);
+    if (name.find('-') == std::string_view::npos) {
+      cstr_ = gst_name;
+      return;
+    }
+    if (name.size() < stack_buf_.size()) {
+      for (size_t i = 0; i < name.size(); ++i) {
+        stack_buf_[i] = (name[i] == '-') ? '_' : name[i];
+      }
+      stack_buf_[name.size()] = '\0';
+      cstr_ = stack_buf_.data();
+    } else {
+      heap_buf_.assign(name.data(), name.size());
+      std::replace(heap_buf_.begin(), heap_buf_.end(), '-', '_');
+      cstr_ = heap_buf_.c_str();
+    }
+  }
+
+  const gchar* c_str() const noexcept { return cstr_; }
+
+ private:
+  std::array<char, 128> stack_buf_;
+  std::string heap_buf_;
+  const gchar* cstr_;
+};
+
 #ifdef GST_PYLON_ENABLE_TEST_HOOKS
 std::atomic<bool> g_test_inject_std_exception{false};
 #endif
@@ -100,6 +150,13 @@ std::atomic<bool> g_test_inject_std_exception{false};
 
 G_DEFINE_ABSTRACT_TYPE_WITH_PRIVATE(GstPylonObject, gst_pylon_object,
                                     GST_TYPE_OBJECT)
+
+static inline PylonObjectImpl* gst_pylon_object_impl(
+    GstPylonObject* self) noexcept {
+  auto* priv = static_cast<GstPylonObjectPrivate*>(
+      gst_pylon_object_get_instance_private(self));
+  return std::launder(reinterpret_cast<PylonObjectImpl*>(priv->impl_storage));
+}
 
 static std::string gst_pylon_object_get_schema_type_name(
     const GstPylonObjectSchema& schema);
@@ -190,7 +247,7 @@ static std::string gst_pylon_object_get_schema_type_name(
 
 /* Set a pylon feature from a gstreamer gst property */
 template <typename F, typename P>
-static void gst_pylon_object_set_pylon_feature(GstPylonObjectPrivate* priv,
+static void gst_pylon_object_set_pylon_feature(PylonObjectImpl* priv,
                                                F get_value, const GValue* value,
                                                const gchar* name);
 
@@ -205,15 +262,14 @@ static T gst_pylon_object_get_pylon_property(GenApi::INodeMap& nodemap,
 
 template <typename F, typename P>
 static void gst_pylon_object_feature_set_value(
-    GParamSpec* pspec, GstPylonObjectPrivate* priv,
+    GParamSpec* pspec, PylonObjectImpl* priv,
     GstPylonParamSpecSelectorData* selector_data, F get_value,
     const GValue* value);
 
 template <typename F, typename P>
 static void gst_pylon_object_feature_get_value(
-    GParamSpec* pspec, GstPylonObjectPrivate* priv,
-    GstPylonParamSpecSelectorData* selector_data, F get_value,
-    const GValue* value);
+    GParamSpec* pspec, PylonObjectImpl* priv,
+    GstPylonParamSpecSelectorData* selector_data, F set_value, GValue* value);
 
 static void gst_pylon_object_finalize(GObject* self);
 
@@ -249,15 +305,15 @@ static void gst_pylon_object_class_init(GstPylonObjectClass* klass) {
 }
 
 static void gst_pylon_object_init(GstPylonObject* self) {
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
+  auto* priv = static_cast<GstPylonObjectPrivate*>(
       gst_pylon_object_get_instance_private(self));
-  new (&priv->camera) std::shared_ptr<Pylon::CBaslerUniversalInstantCamera>();
-  new (&priv->camera_mutex) std::shared_ptr<std::recursive_mutex>();
+  auto* impl = new (priv->impl_storage) PylonObjectImpl();
+  (void)impl;
 }
 
 /* Set pylon feature from gst property */
 template <class F, typename P>
-static void gst_pylon_object_set_pylon_feature(GstPylonObjectPrivate* priv,
+static void gst_pylon_object_set_pylon_feature(PylonObjectImpl* priv,
                                                F get_value, const GValue* value,
                                                const gchar* name) {
   P param(*priv->nodemap, name);
@@ -267,7 +323,7 @@ static void gst_pylon_object_set_pylon_feature(GstPylonObjectPrivate* priv,
 
 template <>
 void gst_pylon_object_set_pylon_feature<GGetInt64, Pylon::CIntegerParameter>(
-    GstPylonObjectPrivate* priv, GGetInt64 get_value, const GValue* value,
+    PylonObjectImpl* priv, GGetInt64 get_value, const GValue* value,
     const gchar* name) {
   Pylon::CIntegerParameter param(*priv->nodemap, name);
   int64_t gst_val = get_value(value);
@@ -294,7 +350,7 @@ void gst_pylon_object_set_pylon_feature<GGetInt64, Pylon::CIntegerParameter>(
 
 template <>
 void gst_pylon_object_set_pylon_feature<GGetDouble, Pylon::CFloatParameter>(
-    GstPylonObjectPrivate* priv, GGetDouble get_value, const GValue* value,
+    PylonObjectImpl* priv, GGetDouble get_value, const GValue* value,
     const gchar* name) {
   Pylon::CFloatParameter param(*priv->nodemap, name);
   double gst_val = get_value(value);
@@ -331,7 +387,7 @@ void gst_pylon_object_set_pylon_feature<GGetDouble, Pylon::CFloatParameter>(
 
 template <>
 void gst_pylon_object_set_pylon_feature<GGetEnum, Pylon::CEnumParameter>(
-    GstPylonObjectPrivate* priv, GGetEnum get_value, const GValue* value,
+    PylonObjectImpl* priv, GGetEnum get_value, const GValue* value,
     const gchar* name) {
   Pylon::CEnumParameter param(*priv->nodemap, name);
   param.SetIntValue(get_value(value));
@@ -411,7 +467,7 @@ static T gst_pylon_object_get_pylon_property(GenApi::INodeMap& nodemap,
 
 template <typename F, typename P>
 static void gst_pylon_object_feature_set_value(
-    GParamSpec* pspec, GstPylonObjectPrivate* priv,
+    GParamSpec* pspec, PylonObjectImpl* priv,
     GstPylonParamSpecSelectorData* selector_data, F get_value,
     const GValue* value) {
   /* The value accepted by the pspec can be a direct feature or a feature that
@@ -424,18 +480,15 @@ static void gst_pylon_object_feature_set_value(
                                              selector_data->feature);
   } else {
     /* Decanonicalize gst to pylon name */
-    gchar** split = g_strsplit(pspec->name, "-", -1);
-    gchar* name_pylon = g_strjoinv("_", split);
-    g_strfreev(split);
+    const PylonFeatureName name_pylon(pspec->name);
     gst_pylon_object_set_pylon_feature<F, P>(priv, get_value, value,
-                                             name_pylon);
-    g_free(name_pylon);
+                                             name_pylon.c_str());
   }
 }
 
 template <typename F, typename P>
 static void gst_pylon_object_feature_get_value(
-    GParamSpec* pspec, GstPylonObjectPrivate* priv,
+    GParamSpec* pspec, PylonObjectImpl* priv,
     GstPylonParamSpecSelectorData* selector_data, F set_value, GValue* value) {
   /* The value accepted by the pspec can be a direct feature or a feature that
    * has a selector. */
@@ -446,12 +499,9 @@ static void gst_pylon_object_feature_get_value(
                                              selector_data->feature);
   } else {
     /* Decanonicalize gst to pylon name */
-    gchar** split = g_strsplit(pspec->name, "-", -1);
-    gchar* name_pylon = g_strjoinv("_", split);
-    g_strfreev(split);
+    const PylonFeatureName name_pylon(pspec->name);
     gst_pylon_object_get_pylon_feature<F, P>(*priv->nodemap, set_value, value,
-                                             name_pylon);
-    g_free(name_pylon);
+                                             name_pylon.c_str());
   }
 }
 
@@ -460,11 +510,11 @@ static void gst_pylon_object_set_property(GObject* object, guint property_id,
                                           GParamSpec* pspec) {
   (void)property_id;
   GstPylonObject* self = GST_PYLON_OBJECT(object);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
   GType value_type = g_type_fundamental(G_VALUE_TYPE(value));
   GstPylonParamSpecSelectorData* selector_data = NULL;
+  const std::string_view prop_name = pspec->name ? pspec->name : "";
 
   if (GST_PYLON_PARAM_FLAG_IS_SET(pspec, GST_PYLON_PARAM_IS_SELECTOR)) {
     selector_data = gst_pylon_param_spec_selector_get_data(pspec);
@@ -475,16 +525,16 @@ static void gst_pylon_object_set_property(GObject* object, guint property_id,
    */
   if (priv->camera && !priv->camera->IsGrabbing()) {
     bool is_cached = false;
-    if (std::string(pspec->name) == "OffsetX") {
+    if (prop_name == "OffsetX") {
       priv->dimension_cache.offsetx = g_value_get_int64(value);
       is_cached = true;
-    } else if (std::string(pspec->name) == "OffsetY") {
+    } else if (prop_name == "OffsetY") {
       priv->dimension_cache.offsety = g_value_get_int64(value);
       is_cached = true;
-    } else if (std::string(pspec->name) == "Width") {
+    } else if (prop_name == "Width") {
       priv->dimension_cache.width = g_value_get_int64(value);
       is_cached = true;
-    } else if (std::string(pspec->name) == "Height") {
+    } else if (prop_name == "Height") {
       priv->dimension_cache.height = g_value_get_int64(value);
       is_cached = true;
     }
@@ -518,7 +568,7 @@ static void gst_pylon_object_set_property(GObject* object, guint property_id,
       case G_TYPE_BOOLEAN:
         gst_pylon_object_feature_set_value<GGetBool, Pylon::CBooleanParameter>(
             pspec, priv, selector_data, g_value_get_boolean, value);
-        if (!g_strcmp0(pspec->name, "AcquisitionFrameRateEnable")) {
+        if (prop_name == "AcquisitionFrameRateEnable") {
           priv->rate_settings.enable = GstPylonRateSource::Child;
           if (priv->framerate_changed_cb)
             priv->framerate_changed_cb(priv->framerate_changed_data, 0);
@@ -586,8 +636,7 @@ static void gst_pylon_object_get_property(GObject* object, guint property_id,
                                           GValue* value, GParamSpec* pspec) {
   (void)property_id;
   GstPylonObject* self = GST_PYLON_OBJECT(object);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
   GstPylonParamSpecSelectorData* selector_data = NULL;
 
@@ -599,21 +648,18 @@ static void gst_pylon_object_get_property(GObject* object, guint property_id,
    * and get from cache if not streaming
    */
   if (priv->camera && !priv->camera->IsGrabbing()) {
+    const std::string_view prop_name = pspec->name ? pspec->name : "";
     bool is_cached = false;
-    if (std::string(pspec->name) == "OffsetX" &&
-        priv->dimension_cache.offsetx >= 0) {
+    if (prop_name == "OffsetX" && priv->dimension_cache.offsetx >= 0) {
       is_cached = true;
       g_value_set_int64(value, priv->dimension_cache.offsetx);
-    } else if (std::string(pspec->name) == "OffsetY" &&
-               priv->dimension_cache.offsety >= 0) {
+    } else if (prop_name == "OffsetY" && priv->dimension_cache.offsety >= 0) {
       is_cached = true;
       g_value_set_int64(value, priv->dimension_cache.offsety);
-    } else if (std::string(pspec->name) == "Width" &&
-               priv->dimension_cache.width >= 0) {
+    } else if (prop_name == "Width" && priv->dimension_cache.width >= 0) {
       is_cached = true;
       g_value_set_int64(value, priv->dimension_cache.width);
-    } else if (std::string(pspec->name) == "Height" &&
-               priv->dimension_cache.height >= 0) {
+    } else if (prop_name == "Height" && priv->dimension_cache.height >= 0) {
       is_cached = true;
       g_value_set_int64(value, priv->dimension_cache.height);
     }
@@ -684,8 +730,7 @@ GObject* gst_pylon_object_new_for_schema(
 
   GObject* obj = G_OBJECT(g_object_new(type, "name", type_name.c_str(), NULL));
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
 
   priv->camera = std::move(camera);
   priv->camera_mutex = std::move(camera_mutex);
@@ -707,8 +752,7 @@ void gst_pylon_object_rebind_nodemap(GObject* obj, GenApi::INodeMap* nodemap) {
   g_return_if_fail(GST_IS_PYLON_OBJECT(obj));
 
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
   priv->nodemap = nodemap;
 }
@@ -719,8 +763,8 @@ void gst_pylon_object_set_framerate_callback(GObject* obj,
   g_return_if_fail(GST_IS_PYLON_OBJECT(obj));
 
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
+  OptionalCameraLock cam_lock(priv->camera_mutex);
   priv->framerate_changed_cb = cb;
   priv->framerate_changed_data = user_data;
 }
@@ -733,8 +777,7 @@ gboolean gst_pylon_object_execute_command(GObject* obj,
   g_return_val_if_fail(err && *err == NULL, FALSE);
 
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
 
   if (!priv->nodemap) {
@@ -816,8 +859,7 @@ void gst_pylon_object_set_enable_correction(GObject* obj,
   g_return_if_fail(GST_IS_PYLON_OBJECT(obj));
 
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
   priv->enable_correction = enable_correction;
 }
@@ -826,8 +868,7 @@ gboolean gst_pylon_object_get_enable_correction(GObject* obj) {
   g_return_val_if_fail(GST_IS_PYLON_OBJECT(obj), FALSE);
 
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
   return priv->enable_correction;
 }
@@ -837,8 +878,7 @@ void gst_pylon_object_get_dimension_cache(GObject* obj, gint* width,
   g_return_if_fail(GST_IS_PYLON_OBJECT(obj));
 
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
   if (width) {
     *width = priv->dimension_cache.width;
@@ -853,8 +893,7 @@ void gst_pylon_object_take_offset_cache(GObject* obj, gint* offsetx,
   g_return_if_fail(GST_IS_PYLON_OBJECT(obj));
 
   GstPylonObject* self = GST_PYLON_OBJECT(obj);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
+  PylonObjectImpl* priv = gst_pylon_object_impl(self);
   OptionalCameraLock cam_lock(priv->camera_mutex);
   if (offsetx) {
     *offsetx = priv->dimension_cache.offsetx;
@@ -868,8 +907,7 @@ void gst_pylon_object_take_offset_cache(GObject* obj, gint* offsetx,
 
 GstPylonRateSettings gst_pylon_object_get_rate_settings(GObject* obj) {
   g_return_val_if_fail(GST_IS_PYLON_OBJECT(obj), GstPylonRateSettings{});
-  auto* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(GST_PYLON_OBJECT(obj)));
+  PylonObjectImpl* priv = gst_pylon_object_impl(GST_PYLON_OBJECT(obj));
   OptionalCameraLock lock(priv->camera_mutex);
   return priv->rate_settings;
 }
@@ -877,21 +915,14 @@ GstPylonRateSettings gst_pylon_object_get_rate_settings(GObject* obj) {
 void gst_pylon_object_set_rate_settings(GObject* obj,
                                         GstPylonRateSettings settings) {
   g_return_if_fail(GST_IS_PYLON_OBJECT(obj));
-  auto* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(GST_PYLON_OBJECT(obj)));
+  PylonObjectImpl* priv = gst_pylon_object_impl(GST_PYLON_OBJECT(obj));
   OptionalCameraLock lock(priv->camera_mutex);
   priv->rate_settings = settings;
 }
 
 static void gst_pylon_object_finalize(GObject* object) {
   GstPylonObject* self = GST_PYLON_OBJECT(object);
-  GstPylonObjectPrivate* priv = static_cast<GstPylonObjectPrivate*>(
-      gst_pylon_object_get_instance_private(self));
-
-  priv->camera.~shared_ptr();
-  new (&priv->camera) std::shared_ptr<Pylon::CBaslerUniversalInstantCamera>();
-  priv->camera_mutex.~shared_ptr();
-  new (&priv->camera_mutex) std::shared_ptr<std::recursive_mutex>();
+  gst_pylon_object_impl(self)->~PylonObjectImpl();
 
   G_OBJECT_CLASS(gst_pylon_object_parent_class)->finalize(object);
 }

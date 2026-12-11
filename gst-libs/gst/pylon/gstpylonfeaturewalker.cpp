@@ -38,18 +38,14 @@
 #include "gstpylonfeaturewalker.h"
 #include "gstpylonobject.h"
 #include "gstpylonparamfactory.h"
+#include "gstpylonselectorutil.h"
 
 #include <string.h>
 
 #include <queue>
 #include <unordered_set>
 
-#define MAX_INT_SELECTOR_ENTRIES 16
-
 /* prototypes */
-std::vector<std::string> gst_pylon_get_enum_entries(
-    GenApi::IEnumeration* enum_node);
-std::vector<std::string> gst_pylon_get_int_entries(GenApi::IInteger* int_node);
 void gst_pylon_camera_install_specs(const std::vector<GParamSpec*>& specs_list,
                                     GObjectClass* oclass, gint& nprop);
 std::vector<GParamSpec*> gst_pylon_camera_handle_node(
@@ -83,11 +79,6 @@ static const std::unordered_set<std::string> categoryfilter_set = {
                             MultipleROI features typically have more. */
 };
 
-/* filter for selector nodes */
-std::unordered_set<std::string> selectorfilter_set = {
-    "DeviceLinkSelector",
-};
-
 /* filter for features that are not supported */
 bool is_unsupported_feature(const std::string& feature_name) {
   /* check on exception list */
@@ -113,131 +104,12 @@ bool is_unsupported_category(const std::string& category_name) {
 
 /* filter for selectors and categories that are supported */
 bool is_unsupported_selector(const std::string& feature_name) {
-  return selectorfilter_set.find(feature_name) != selectorfilter_set.end();
-}
-
-std::vector<std::string> gst_pylon_get_enum_entries(
-    GenApi::IEnumeration* enum_node) {
-  GenApi::NodeList_t enum_entries;
-  std::vector<std::string> entry_names;
-
-  g_return_val_if_fail(enum_node, entry_names);
-
-  /* Calculate prefix length to strip */
-  const auto prefix_str = std::string("EnumEntry_") +
-                          enum_node->GetNode()->GetName().c_str() +
-                          std::string("_");
-  auto prefix_len = prefix_str.length();
-
-  /* Add enum values */
-  enum_node->GetEntries(enum_entries);
-
-  for (auto const& e : enum_entries) {
-    if (!GenApi::IsImplemented(e)) {
-      /* Skip all entries that don't exist on this device */
-      continue;
-    }
-    auto enum_name = std::string(e->GetName());
-    entry_names.push_back(enum_name.substr(prefix_len));
-  }
-
-  return entry_names;
-}
-
-std::vector<std::string> gst_pylon_get_int_entries(GenApi::IInteger* int_node) {
-  std::vector<std::string> entry_names;
-
-  g_return_val_if_fail(int_node, entry_names);
-
-  const int64_t min_val = int_node->GetMin();
-  const int64_t max_val = int_node->GetMax();
-  const int64_t inc_val = int_node->GetInc();
-  if (inc_val <= 0 || min_val > max_val) {
-    return entry_names;
-  }
-
-  for (int64_t i = min_val; i <= max_val; i += inc_val) {
-    /* Limit integer based selectors to MAX_INT_SELECTOR_ENTRIES entries */
-    if (entry_names.size() >= static_cast<size_t>(MAX_INT_SELECTOR_ENTRIES)) {
-      break;
-    }
-    entry_names.push_back(std::to_string(i));
-    if (i > max_val - inc_val) {
-      break;
-    }
-  }
-
-  return entry_names;
+  return gst_pylon_is_unsupported_selector(feature_name);
 }
 
 std::vector<std::string> GstPylonFeatureWalker::process_selector_features(
     GenApi::INode* node, GenApi::INode** selector_node) {
-  std::vector<std::string> enum_values;
-  std::string error_msg;
-
-  g_return_val_if_fail(node, enum_values);
-  g_return_val_if_fail(selector_node, enum_values);
-
-  auto sel_node = dynamic_cast<GenApi::ISelector*>(node);
-  if (!sel_node) {
-    std::string msg = std::string(node->GetName()) + " is an invalid node";
-    throw Pylon::GenericException(msg.c_str(), __FILE__, __LINE__);
-  }
-
-  GenApi::FeatureList_t selectors;
-  bool is_direct_feature = false;
-
-  sel_node->GetSelectingFeatures(selectors);
-
-  /* At the time being features with multiple selectors are not supported */
-  guint max_selectors = 1;
-  if (selectors.size() > max_selectors) {
-    error_msg = "\"" + std::string(node->GetDisplayName()) + "\"" +
-                " has more than " + std::to_string(max_selectors) +
-                " selectors, ignoring!";
-    throw Pylon::GenericException(error_msg.c_str(), __FILE__, __LINE__);
-  }
-
-  /* If the feature has no selectors then it is a "direct" feature, it does
-   * not depend on any other selector
-   */
-  if (selectors.empty()) {
-    is_direct_feature = true;
-  } else {
-    /* If the selector is in negative list it is a "direct" feature and
-     * selector is ignored  */
-    auto selector = selectors.at(0);
-    is_direct_feature |=
-        is_unsupported_selector(std::string(selector->GetNode()->GetName()));
-  }
-
-  if (is_direct_feature) {
-    enum_values.push_back("direct-feature");
-    return enum_values;
-  }
-
-  auto selector = selectors.at(0);
-  *selector_node = selector->GetNode();
-
-  gint selector_type = (*selector_node)->GetPrincipalInterfaceType();
-  switch (selector_type) {
-    case GenApi::intfIEnumeration:
-      enum_values = gst_pylon_get_enum_entries(
-          dynamic_cast<GenApi::IEnumeration*>(selector));
-      break;
-    case GenApi::intfIInteger:
-      enum_values =
-          gst_pylon_get_int_entries(dynamic_cast<GenApi::IInteger*>(selector));
-      break;
-    default:
-      error_msg = "Selector \"" + std::string((*selector_node)->GetName()) +
-                  "\"" + " is of invalid type " +
-                  std::to_string(selector_type) + ", ignoring feature " + "\"" +
-                  std::string(node->GetDisplayName()) + "\"";
-      throw Pylon::GenericException(error_msg.c_str(), __FILE__, __LINE__);
-  }
-
-  return enum_values;
+  return gst_pylon_process_selector_features(node, selector_node);
 }
 
 namespace {
@@ -331,11 +203,19 @@ std::vector<GParamSpec*> gst_pylon_camera_handle_node(
     try {
       if (NULL != selector_node) {
         switch (selector_node->GetPrincipalInterfaceType()) {
-          case GenApi::intfIEnumeration:
+          case GenApi::intfIEnumeration: {
             param.Attach(selector_node);
-            selector_value =
-                param.GetEntryByName(enum_value.c_str())->GetValue();
+            GenApi::IEnumEntry* entry =
+                param.GetEntryByName(enum_value.c_str());
+            if (!entry) {
+              std::string msg = "Enum selector entry '" + enum_value +
+                                "' not found for selector '" +
+                                selector_node->GetName().c_str() + "'";
+              throw Pylon::GenericException(msg.c_str(), __FILE__, __LINE__);
+            }
+            selector_value = entry->GetValue();
             break;
+          }
           case GenApi::intfIInteger: {
             gint64 parsed = 0;
             GError* parse_err = NULL;
@@ -383,6 +263,7 @@ void gst_pylon_camera_install_specs(const std::vector<GParamSpec*>& specs_list,
         g_object_class_install_property(oclass, nprop, pspec);
         nprop++;
       } else {
+        g_param_spec_ref_sink(pspec);
         g_param_spec_unref(pspec);
       }
     }
@@ -411,8 +292,12 @@ void GstPylonFeatureWalker::install_properties(
   gint nprop = 1;
   GenApi::INode* root_node = schema.node_map().GetNode("Root");
   auto worklist = std::queue<GenApi::INode*>();
+  std::unordered_set<GenApi::INode*> visited;
 
-  worklist.push(root_node);
+  if (root_node) {
+    worklist.push(root_node);
+    visited.insert(root_node);
+  }
 
   while (!worklist.empty()) {
     auto node = worklist.front();
@@ -430,9 +315,6 @@ void GstPylonFeatureWalker::install_properties(
         node->GetPrincipalInterfaceType() != GenApi::intfICommand &&
         node->GetPrincipalInterfaceType() != GenApi::intfIRegister &&
         sel_node && !sel_node->IsSelector()) {
-      GenICam::gcstring value;
-      GenICam::gcstring attrib;
-
       try {
         if (!single_feature ||
             (single_feature && std::string(node->GetName().c_str()) ==
@@ -456,7 +338,10 @@ void GstPylonFeatureWalker::install_properties(
       GenApi::FeatureList_t features;
       category_node->GetFeatures(features);
       for (auto const& f : features) {
-        worklist.push(f->GetNode());
+        GenApi::INode* child_node = f ? f->GetNode() : nullptr;
+        if (child_node && visited.insert(child_node).second) {
+          worklist.push(child_node);
+        }
       }
     }
   }

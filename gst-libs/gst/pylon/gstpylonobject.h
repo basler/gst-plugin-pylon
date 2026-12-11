@@ -38,7 +38,6 @@
 #  include "config.h"
 #endif
 
-#include <gst/pylon/gstpylon-prelude.h>
 #include <gst/pylon/gstpyloncache.h>
 #include <gst/pylon/gstpylonincludes.h>
 
@@ -47,7 +46,6 @@
 #include <string>
 
 #define GST_TYPE_PYLON_OBJECT (gst_pylon_object_get_type())
-EXT_PYLONSRC_API
 G_DECLARE_DERIVABLE_TYPE(GstPylonObject, gst_pylon_object, GST, PYLON_OBJECT,
                          GstObject)
 
@@ -67,23 +65,19 @@ struct GstPylonObjectSchema {
   GenApi::INodeMap& node_map() const { return *nodemap; }
 };
 
-EXT_PYLONSRC_API GType
-gst_pylon_object_register_schema(const GstPylonObjectSchema& schema);
-EXT_PYLONSRC_API GObject* gst_pylon_object_new_for_schema(
+GType gst_pylon_object_register_schema(const GstPylonObjectSchema& schema);
+GObject* gst_pylon_object_new_for_schema(
     std::shared_ptr<Pylon::CBaslerUniversalInstantCamera> camera,
     const GstPylonObjectSchema& schema, gboolean enable_correction,
     std::shared_ptr<std::recursive_mutex> camera_mutex = nullptr);
-EXT_PYLONSRC_API void gst_pylon_object_rebind_nodemap(
-    GObject* obj, GenApi::INodeMap* nodemap);
-EXT_PYLONSRC_API void gst_pylon_object_set_enable_correction(
-    GObject* obj, gboolean enable_correction);
-EXT_PYLONSRC_API gboolean gst_pylon_object_get_enable_correction(GObject* obj);
-EXT_PYLONSRC_API void gst_pylon_object_get_dimension_cache(GObject* obj,
-                                                           gint* width,
-                                                           gint* height);
-EXT_PYLONSRC_API void gst_pylon_object_take_offset_cache(GObject* obj,
-                                                         gint* offsetx,
-                                                         gint* offsety);
+void gst_pylon_object_rebind_nodemap(GObject* obj, GenApi::INodeMap* nodemap);
+void gst_pylon_object_set_enable_correction(GObject* obj,
+                                            gboolean enable_correction);
+gboolean gst_pylon_object_get_enable_correction(GObject* obj);
+void gst_pylon_object_get_dimension_cache(GObject* obj, gint* width,
+                                          gint* height);
+void gst_pylon_object_take_offset_cache(GObject* obj, gint* offsetx,
+                                        gint* offsety);
 enum class GstPylonRateSource { Default, Child, Pfs };
 
 struct GstPylonRateSettings {
@@ -91,23 +85,23 @@ struct GstPylonRateSettings {
   GstPylonRateSource enable;
 };
 
-EXT_PYLONSRC_API GstPylonRateSettings
-gst_pylon_object_get_rate_settings(GObject* obj);
-EXT_PYLONSRC_API void gst_pylon_object_set_rate_settings(
-    GObject* obj, GstPylonRateSettings settings);
+GstPylonRateSettings gst_pylon_object_get_rate_settings(GObject* obj);
+void gst_pylon_object_set_rate_settings(GObject* obj,
+                                        GstPylonRateSettings settings);
 
-EXT_PYLONSRC_API void gst_pylon_object_set_framerate_callback(
-    GObject* obj, GstPylonFramerateChangedCb cb, gpointer user_data);
-EXT_PYLONSRC_API gboolean gst_pylon_object_execute_command(
-    GObject* obj, const gchar* command_name, GError** err);
+void gst_pylon_object_set_framerate_callback(GObject* obj,
+                                             GstPylonFramerateChangedCb cb,
+                                             gpointer user_data);
+gboolean gst_pylon_object_execute_command(GObject* obj,
+                                          const gchar* command_name,
+                                          GError** err);
 
-EXT_PYLONSRC_API void gst_pylon_object_set_pylon_selector(
-    GenApi::INodeMap& nodemap, const gchar* selector_name,
-    gint64& selector_value);
+void gst_pylon_object_set_pylon_selector(GenApi::INodeMap& nodemap,
+                                         const gchar* selector_name,
+                                         gint64& selector_value);
 
 #ifdef GST_PYLON_ENABLE_TEST_HOOKS
-EXT_PYLONSRC_API void gst_pylon_object_test_set_inject_std_exception(
-    gboolean enable);
+void gst_pylon_object_test_set_inject_std_exception(gboolean enable);
 #endif
 
 #endif

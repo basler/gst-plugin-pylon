@@ -35,45 +35,16 @@
 #endif
 
 #include "gstpyloncache.h"
+#include "gstpyloncacheutil.h"
 #include "gstpylondebug.h"
 
-#include <errno.h>
-#include <glib/gfileutils.h>
-#include <glib/gstdio.h>
 #include <gst/pylon/gstpylonincludes.h>
 
-#define DIRERR -1
-
-/* prototypes */
-static std::string gst_pylon_cache_create_filepath(
-    const std::string& cache_filename);
-
-static std::string gst_pylon_cache_create_filepath(
-    const std::string& cache_filename) {
-  gchar* filename_hash =
-      g_compute_checksum_for_string(G_CHECKSUM_SHA256, cache_filename.c_str(),
-                                    strlen(cache_filename.c_str()));
-  std::string filename_hash_str = filename_hash;
-  g_free(filename_hash);
-
-  std::string dirpath = std::string(g_get_user_cache_dir()) + "/" + "gstpylon";
-
-  /* Create gstpylon directory */
-  gint dir_permissions = 0700;
-  gint ret = g_mkdir_with_parents(dirpath.c_str(), dir_permissions);
-  std::string filepath = dirpath + "/" + filename_hash_str + ".config";
-  if (DIRERR == ret) {
-    std::string msg =
-        "Failed to create " + dirpath + ": " + std::string(strerror(errno));
-    GST_WARNING("%s", msg.c_str());
-  }
-
-  return filepath;
-}
+#include <utility>
 
 GstPylonCache::GstPylonCache(const std::string& name,
                              gboolean enable_limit_probe)
-    : filepath(gst_pylon_cache_create_filepath(name)),
+    : filepath(gst_pylon_cache_build_filepath(name, ".config")),
       feature_cache_dict(g_key_file_new()),
       is_modified(FALSE),
       enable_limit_probe(enable_limit_probe) {
@@ -83,7 +54,30 @@ GstPylonCache::GstPylonCache(const std::string& name,
   }
 }
 
-GstPylonCache::~GstPylonCache() { g_key_file_free(this->feature_cache_dict); }
+GstPylonCache::GstPylonCache(GstPylonCache&& other) noexcept
+    : filepath(std::move(other.filepath)),
+      feature_cache_dict(std::exchange(other.feature_cache_dict, nullptr)),
+      is_modified(std::exchange(other.is_modified, FALSE)),
+      enable_limit_probe(other.enable_limit_probe) {}
+
+GstPylonCache& GstPylonCache::operator=(GstPylonCache&& other) noexcept {
+  if (this != &other) {
+    if (this->feature_cache_dict) {
+      g_key_file_free(this->feature_cache_dict);
+    }
+    filepath = std::move(other.filepath);
+    feature_cache_dict = std::exchange(other.feature_cache_dict, nullptr);
+    is_modified = std::exchange(other.is_modified, FALSE);
+    enable_limit_probe = other.enable_limit_probe;
+  }
+  return *this;
+}
+
+GstPylonCache::~GstPylonCache() {
+  if (this->feature_cache_dict) {
+    g_key_file_free(this->feature_cache_dict);
+  }
+}
 
 gboolean GstPylonCache::IsLimitProbeEnabled() const {
   const gchar* env = g_getenv("GST_PYLON_PROBE_LIMITS");
@@ -121,53 +115,20 @@ gboolean GstPylonCache::LoadCacheFile() {
 gboolean GstPylonCache::HasNewSettings() { return is_modified; }
 
 void GstPylonCache::CreateCacheFile() {
-  GError* file_err = NULL;
   gchar* contents = NULL;
   gsize length = 0;
 
   contents = g_key_file_to_data(this->feature_cache_dict, &length, NULL);
   g_assert(contents != NULL);
 
-  /* Write to a process-unique temporary sibling and atomically rename into
-   * place so concurrent pipelines starting on the same camera model never
-   * collide or observe partially written cache files. */
-  gchar* tmp_path = g_strdup_printf("%s.tmp.%u.%p", this->filepath.c_str(),
-                                    static_cast<guint>(g_random_int()),
-                                    static_cast<const void*>(this));
-
-#if defined(GLIB_VERSION_2_66) && GLIB_VERSION_MIN_REQUIRED >= GLIB_VERSION_2_66
-  gboolean ret = g_file_set_contents_full(
-      tmp_path, contents, length,
-      static_cast<GFileSetContentsFlags>(G_FILE_SET_CONTENTS_CONSISTENT), 0600,
-      &file_err);
-#else
-  gboolean ret = g_file_set_contents(tmp_path, contents, length, &file_err);
-#endif
-
+  std::string err_msg;
+  const bool ok = gst_pylon_cache_write_atomic(
+      this->filepath, contents, static_cast<gssize>(length), &err_msg, this);
   g_free(contents);
 
-  if (!ret) {
-    g_unlink(tmp_path);
-    g_free(tmp_path);
-    std::string file_err_str = file_err ? file_err->message : "write failed";
-    if (file_err) {
-      g_error_free(file_err);
-    }
-    throw Pylon::GenericException(file_err_str.c_str(), __FILE__, __LINE__);
+  if (!ok) {
+    throw Pylon::GenericException(err_msg.c_str(), __FILE__, __LINE__);
   }
-
-  (void)g_chmod(tmp_path, 0600);
-
-  if (g_rename(tmp_path, this->filepath.c_str()) != 0) {
-    const int saved_errno = errno;
-    g_unlink(tmp_path);
-    g_free(tmp_path);
-    std::string msg = "Failed to commit cache file " + this->filepath + ": " +
-                      std::string(strerror(saved_errno));
-    throw Pylon::GenericException(msg.c_str(), __FILE__, __LINE__);
-  }
-
-  g_free(tmp_path);
 }
 
 void GstPylonCache::SetIntegerAttribute(const char* feature,

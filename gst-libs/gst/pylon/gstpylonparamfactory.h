@@ -48,27 +48,22 @@ class GstPylonParamFactory {
                          guint64 selector_value);
 
  private:
-  GParamSpec* gst_pylon_make_spec_int64(GenApi::INode* node);
-  GParamSpec* gst_pylon_make_spec_selector_int64(GenApi::INode* node,
-                                                 GenApi::INode* selector,
-                                                 guint64 selector_value);
-  GParamSpec* gst_pylon_make_spec_bool(GenApi::INode* node);
-  GParamSpec* gst_pylon_make_spec_selector_bool(GenApi::INode* node,
-                                                GenApi::INode* selector,
-                                                guint64 selector_value);
-  GParamSpec* gst_pylon_make_spec_double(GenApi::INode* node);
-  GParamSpec* gst_pylon_make_spec_selector_double(GenApi::INode* node,
-                                                  GenApi::INode* selector,
-                                                  guint64 selector_value);
-  GParamSpec* gst_pylon_make_spec_str(GenApi::INode* node);
-  GParamSpec* gst_pylon_make_spec_selector_str(GenApi::INode* node,
-                                               GenApi::INode* selector,
-                                               guint64 selector_value);
+  GParamSpec* gst_pylon_make_spec_int64(GenApi::INode* node,
+                                        GenApi::INode* selector = nullptr,
+                                        guint64 selector_value = 0);
+  GParamSpec* gst_pylon_make_spec_bool(GenApi::INode* node,
+                                       GenApi::INode* selector = nullptr,
+                                       guint64 selector_value = 0);
+  GParamSpec* gst_pylon_make_spec_double(GenApi::INode* node,
+                                         GenApi::INode* selector = nullptr,
+                                         guint64 selector_value = 0);
+  GParamSpec* gst_pylon_make_spec_str(GenApi::INode* node,
+                                      GenApi::INode* selector = nullptr,
+                                      guint64 selector_value = 0);
   GType gst_pylon_make_enum_type(GenApi::INode* node);
-  GParamSpec* gst_pylon_make_spec_enum(GenApi::INode* node);
-  GParamSpec* gst_pylon_make_spec_selector_enum(GenApi::INode* node,
-                                                GenApi::INode* selector,
-                                                guint64 selector_value);
+  GParamSpec* gst_pylon_make_spec_enum(GenApi::INode* node,
+                                       GenApi::INode* selector = nullptr,
+                                       guint64 selector_value = 0);
 
  private:
   const GstPylonObjectSchema& schema;

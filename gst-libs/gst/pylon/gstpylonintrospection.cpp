@@ -115,27 +115,91 @@ GParamFlags gst_pylon_query_access(GenApi::INodeMap& nodemap,
   return static_cast<GParamFlags>(flags);
 }
 
-void gst_pylon_query_feature_properties_double(
-    GenApi::INodeMap& nodemap, GenApi::INode* node,
-    GstPylonCache& feature_cache, GParamFlags& flags,
-    gdouble& minimum_under_all_settings, gdouble& maximum_under_all_settings,
-    GenApi::INode* selector, gint64 selector_value,
-    GstPylonDeviceProfile device_profile) {
-  g_return_if_fail(node);
+namespace {
 
-  gchar* feature_cache_name = NULL;
+gchar* MakeFeatureCacheName(GenApi::INodeMap& nodemap, GenApi::INode* node,
+                            GenApi::INode* selector, gint64 selector_value) {
   if (selector) {
-    feature_cache_name = gst_pylon_create_selected_name(
-        nodemap, node->GetName().c_str(), selector->GetName().c_str(),
-        selector_value);
-  } else {
-    feature_cache_name = g_strdup(node->GetName().c_str());
+    return gst_pylon_create_selected_name(nodemap, node->GetName().c_str(),
+                                          selector->GetName().c_str(),
+                                          selector_value);
+  }
+  return g_strdup(node->GetName().c_str());
+}
+
+template <typename T>
+struct NumericFeatureTraits;
+
+template <>
+struct NumericFeatureTraits<gint64> {
+  static constexpr const char* kTypeName = "integer";
+
+  static bool GetCachedProps(GstPylonCache& cache, const gchar* name,
+                             gint64& min_val, gint64& max_val,
+                             GParamFlags& flags) {
+    return cache.GetIntProps(name, min_val, max_val, flags);
   }
 
+  static void SetCachedProps(GstPylonCache& cache, const gchar* name,
+                             gint64 min_val, gint64 max_val,
+                             GParamFlags flags) {
+    cache.SetIntProps(name, min_val, max_val, flags);
+  }
+
+  static void ProbeLimits(GenApi::INode* node, gint64& min_val, gint64& max_val,
+                          GstPylonDeviceProfile device_profile) {
+    gst_pylon_probe_integer_limits(node, min_val, max_val, device_profile);
+  }
+
+  static gint64 QueryLimit(GenApi::INode* node, const std::string& limit) {
+    return gst_pylon_query_integer_limit(node, limit);
+  }
+};
+
+template <>
+struct NumericFeatureTraits<gdouble> {
+  static constexpr const char* kTypeName = "float";
+
+  static bool GetCachedProps(GstPylonCache& cache, const gchar* name,
+                             gdouble& min_val, gdouble& max_val,
+                             GParamFlags& flags) {
+    return cache.GetDoubleProps(name, min_val, max_val, flags);
+  }
+
+  static void SetCachedProps(GstPylonCache& cache, const gchar* name,
+                             gdouble min_val, gdouble max_val,
+                             GParamFlags flags) {
+    cache.SetDoubleProps(name, min_val, max_val, flags);
+  }
+
+  static void ProbeLimits(GenApi::INode* node, gdouble& min_val,
+                          gdouble& max_val,
+                          GstPylonDeviceProfile device_profile) {
+    gst_pylon_probe_double_limits(node, min_val, max_val, device_profile);
+  }
+
+  static gdouble QueryLimit(GenApi::INode* node, const std::string& limit) {
+    return gst_pylon_query_double_limit(node, limit);
+  }
+};
+
+template <typename T>
+void QueryNumericFeatureProperties(
+    GenApi::INodeMap& nodemap, GenApi::INode* node,
+    GstPylonCache& feature_cache, GParamFlags& flags,
+    T& minimum_under_all_settings, T& maximum_under_all_settings,
+    GenApi::INode* selector, gint64 selector_value,
+    GstPylonDeviceProfile device_profile) {
+  using Traits = NumericFeatureTraits<T>;
+  g_return_if_fail(node);
+
+  gchar* feature_cache_name =
+      MakeFeatureCacheName(nodemap, node, selector, selector_value);
+
   /* If access to a feature cache entry fails, create new props dynamically */
-  if (!feature_cache.GetDoubleProps(feature_cache_name,
-                                    minimum_under_all_settings,
-                                    maximum_under_all_settings, flags)) {
+  if (!Traits::GetCachedProps(feature_cache, feature_cache_name,
+                              minimum_under_all_settings,
+                              maximum_under_all_settings, flags)) {
     try {
       if (selector) {
         gst_pylon_object_set_pylon_selector(
@@ -143,31 +207,44 @@ void gst_pylon_query_feature_properties_double(
       }
       flags = gst_pylon_query_access(nodemap, node, device_profile);
       if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
-        minimum_under_all_settings = 0.0;
-        maximum_under_all_settings = 0.0;
+        minimum_under_all_settings = T{0};
+        maximum_under_all_settings = T{0};
       } else if (feature_cache.IsLimitProbeEnabled()) {
-        gst_pylon_probe_double_limits(node, minimum_under_all_settings,
-                                      maximum_under_all_settings,
-                                      device_profile);
+        Traits::ProbeLimits(node, minimum_under_all_settings,
+                            maximum_under_all_settings, device_profile);
       } else if (!gst_pylon_try_prior_limits(device_profile, node,
                                              minimum_under_all_settings,
                                              maximum_under_all_settings)) {
-        minimum_under_all_settings = gst_pylon_query_double_limit(node, "min");
-        maximum_under_all_settings = gst_pylon_query_double_limit(node, "max");
+        minimum_under_all_settings = Traits::QueryLimit(node, "min");
+        maximum_under_all_settings = Traits::QueryLimit(node, "max");
       }
     } catch (const GenICam::GenericException& e) {
-      GST_DEBUG("Caching unavailable float feature '%s': %s",
+      GST_DEBUG("Caching unavailable %s feature '%s': %s", Traits::kTypeName,
                 feature_cache_name, e.GetDescription());
       flags = static_cast<GParamFlags>(0);
-      minimum_under_all_settings = 0.0;
-      maximum_under_all_settings = 0.0;
+      minimum_under_all_settings = T{0};
+      maximum_under_all_settings = T{0};
     }
 
-    feature_cache.SetDoubleProps(feature_cache_name, minimum_under_all_settings,
-                                 maximum_under_all_settings, flags);
+    Traits::SetCachedProps(feature_cache, feature_cache_name,
+                           minimum_under_all_settings,
+                           maximum_under_all_settings, flags);
   }
 
   g_free(feature_cache_name);
+}
+
+}  // namespace
+
+void gst_pylon_query_feature_properties_double(
+    GenApi::INodeMap& nodemap, GenApi::INode* node,
+    GstPylonCache& feature_cache, GParamFlags& flags,
+    gdouble& minimum_under_all_settings, gdouble& maximum_under_all_settings,
+    GenApi::INode* selector, gint64 selector_value,
+    GstPylonDeviceProfile device_profile) {
+  QueryNumericFeatureProperties<gdouble>(
+      nodemap, node, feature_cache, flags, minimum_under_all_settings,
+      maximum_under_all_settings, selector, selector_value, device_profile);
 }
 
 void gst_pylon_query_feature_properties_flags(
@@ -176,14 +253,8 @@ void gst_pylon_query_feature_properties_flags(
     gint64 selector_value, GstPylonDeviceProfile device_profile) {
   g_return_if_fail(node);
 
-  gchar* feature_cache_name = NULL;
-  if (selector) {
-    feature_cache_name = gst_pylon_create_selected_name(
-        nodemap, node->GetName().c_str(), selector->GetName().c_str(),
-        selector_value);
-  } else {
-    feature_cache_name = g_strdup(node->GetName().c_str());
-  }
+  gchar* feature_cache_name =
+      MakeFeatureCacheName(nodemap, node, selector, selector_value);
 
   if (!feature_cache.GetFlags(feature_cache_name, flags)) {
     try {
@@ -209,50 +280,7 @@ void gst_pylon_query_feature_properties_integer(
     gint64& minimum_under_all_settings, gint64& maximum_under_all_settings,
     GenApi::INode* selector, gint64 selector_value,
     GstPylonDeviceProfile device_profile) {
-  g_return_if_fail(node);
-
-  gchar* feature_cache_name = NULL;
-  if (selector) {
-    feature_cache_name = gst_pylon_create_selected_name(
-        nodemap, node->GetName().c_str(), selector->GetName().c_str(),
-        selector_value);
-  } else {
-    feature_cache_name = g_strdup(node->GetName().c_str());
-  }
-
-  /* If access to a feature cache entry fails, create new props dynamically */
-  if (!feature_cache.GetIntProps(feature_cache_name, minimum_under_all_settings,
-                                 maximum_under_all_settings, flags)) {
-    try {
-      if (selector) {
-        gst_pylon_object_set_pylon_selector(
-            nodemap, selector->GetName().c_str(), selector_value);
-      }
-      flags = gst_pylon_query_access(nodemap, node, device_profile);
-      if (!(flags & (G_PARAM_READABLE | G_PARAM_WRITABLE))) {
-        minimum_under_all_settings = 0;
-        maximum_under_all_settings = 0;
-      } else if (feature_cache.IsLimitProbeEnabled()) {
-        gst_pylon_probe_integer_limits(node, minimum_under_all_settings,
-                                       maximum_under_all_settings,
-                                       device_profile);
-      } else if (!gst_pylon_try_prior_limits(device_profile, node,
-                                             minimum_under_all_settings,
-                                             maximum_under_all_settings)) {
-        minimum_under_all_settings = gst_pylon_query_integer_limit(node, "min");
-        maximum_under_all_settings = gst_pylon_query_integer_limit(node, "max");
-      }
-    } catch (const GenICam::GenericException& e) {
-      GST_DEBUG("Caching unavailable integer feature '%s': %s",
-                feature_cache_name, e.GetDescription());
-      flags = static_cast<GParamFlags>(0);
-      minimum_under_all_settings = 0;
-      maximum_under_all_settings = 0;
-    }
-
-    feature_cache.SetIntProps(feature_cache_name, minimum_under_all_settings,
-                              maximum_under_all_settings, flags);
-  }
-
-  g_free(feature_cache_name);
+  QueryNumericFeatureProperties<gint64>(
+      nodemap, node, feature_cache, flags, minimum_under_all_settings,
+      maximum_under_all_settings, selector, selector_value, device_profile);
 }

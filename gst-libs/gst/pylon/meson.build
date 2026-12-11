@@ -105,19 +105,9 @@ else
   pylon_install_rpath = ''
 endif
 
-gstpylon_sources = [ 
-  'gstpyloncache.cpp',
+gstpylon_sources = [
   'gstpylondebug.cpp',
-  'gstpylonfeatureprior.cpp',
-  'gstpylonfeaturewalker.cpp',
-  'gstpyloninspectcache.cpp',
-  'gstpylonintrospection.cpp',
-  'gstpylonlimitprobe.cpp',
   'gstpylonmeta.cpp',
-  'gstpylonobject.cpp',
-  'gstpylonparamspecs.cpp',
-  'gstpylonparamfactory.cpp',
-  'gstpylontlenumerate.cpp',
 ]
 
 gstpylon_headers = [
@@ -128,13 +118,10 @@ gstpylon_headers = [
 install_headers(gstpylon_headers, subdir : 'gstreamer-1.0/gst/pylon/')
 
 gstpylon_cpp_args = gst_plugin_pylon_args + ['-DBUILDING_EXT_PYLONSRC']
-if get_option('test-hooks')
-  gstpylon_cpp_args += ['-DGST_PYLON_ENABLE_TEST_HOOKS']
-endif
 
 gstpylon = library('gstpylon-' + api_version,
   gstpylon_sources,
-  c_args : gst_plugin_pylon_args + '-DBUILDING_EXT_PYLONSRC',
+  c_args : gst_plugin_pylon_args + ['-DBUILDING_EXT_PYLONSRC'],
   cpp_args : gstpylon_cpp_args,
   link_args : [noseh_link_args],
   gnu_symbol_visibility: 'inlineshidden',
@@ -154,4 +141,41 @@ gstpylon_dep = declare_dependency(link_with : gstpylon,
 
 # For examples to mimic what they would to on an installed setud
 meson.override_dependency('gstpylon', gstpylon_dep)
+
+# Internal C++ implementation linked statically into the plugin and internal
+# unit tests only (never into libgstpylon-1.0.so, avoiding duplicate GType
+# registration and split static mutexes).
+gstpylon_internal_sources = [
+  'gstpyloncache.cpp',
+  'gstpylonfeatureprior.cpp',
+  'gstpylonfeaturewalker.cpp',
+  'gstpyloninspectcache.cpp',
+  'gstpylonintrospection.cpp',
+  'gstpylonlimitprobe.cpp',
+  'gstpylonobject.cpp',
+  'gstpylonparamspecs.cpp',
+  'gstpylonparamfactory.cpp',
+  'gstpylontlenumerate.cpp',
+]
+
+gstpylon_internal_cpp_args = gst_plugin_pylon_args
+if get_option('test-hooks')
+  gstpylon_internal_cpp_args += ['-DGST_PYLON_ENABLE_TEST_HOOKS']
+endif
+
+gstpylon_internal = static_library('gstpylon_internal',
+  gstpylon_internal_sources,
+  c_args : gst_plugin_pylon_args,
+  cpp_args : gstpylon_internal_cpp_args,
+  gnu_symbol_visibility: 'inlineshidden',
+  include_directories : [configinc],
+  dependencies : [gstpylon_dep],
+  pic : true,
+  install : false,
+)
+
+gstpylon_internal_dep = declare_dependency(
+  link_with : gstpylon_internal,
+  dependencies : [gstpylon_dep],
+)
 

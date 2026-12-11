@@ -32,19 +32,17 @@
 
 #pragma once
 
-#include <gst/pylon/gstpylon-prelude.h>
 #include <gst/pylon/gstpylonincludes.h>
 
 #include <string>
 
 /* Convert a Pylon device class string (e.g. "BaslerUsb", "BaslerGigE") into a
  * normalized lowercase transport-layer token ("usb", "gige", "cxp", ...). */
-EXT_PYLONSRC_API std::string gst_pylon_get_tl_friendly_name(
-    const Pylon::String_t& tl_class);
+std::string gst_pylon_get_tl_friendly_name(const Pylon::String_t& tl_class);
 
 /* Enumerate Pylon devices while honoring PYLONSRC_SKIP_TRANSPORT_LAYERS (or
  * GST_PYLON_SKIP_TL), e.g. "gige,cxp". Always releases created transport-layer
  * handles via CTlFactory::ReleaseTl(). */
-EXT_PYLONSRC_API void gst_pylon_enumerate_devices(
+void gst_pylon_enumerate_devices(
     Pylon::DeviceInfoList_t& device_list,
     const Pylon::DeviceInfoList_t* filter = nullptr);

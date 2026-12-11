@@ -38,265 +38,279 @@
 #include "gstpylonfeatureprior.h"
 
 #include <algorithm>
-#include <unordered_map>
-#include <unordered_set>
+#include <array>
+#include <cstddef>
+#include <string_view>
 
 namespace {
 
+template <typename Rule>
+struct RuleEntry {
+  std::string_view name;
+  Rule rule;
+};
+
+template <std::size_t N>
+constexpr bool is_sorted_names(const std::array<std::string_view, N> &arr) {
+  for (std::size_t i = 1; i < N; ++i) {
+    if (!(arr[i - 1] < arr[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename Rule, std::size_t N>
+constexpr bool is_sorted_rules(const std::array<RuleEntry<Rule>, N> &arr) {
+  for (std::size_t i = 1; i < N; ++i) {
+    if (!(arr[i - 1].name < arr[i].name)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <std::size_t N>
+bool contains_sorted(const std::array<std::string_view, N> &arr,
+                     std::string_view key) {
+  const auto it = std::lower_bound(arr.begin(), arr.end(), key);
+  return it != arr.end() && *it == key;
+}
+
+template <typename Rule, std::size_t N>
+const Rule *find_sorted_rule(const std::array<RuleEntry<Rule>, N> &arr,
+                             std::string_view key) {
+  const auto it =
+      std::lower_bound(arr.begin(), arr.end(), key,
+                       [](const RuleEntry<Rule> &entry, std::string_view k) {
+                         return entry.name < k;
+                       });
+  if (it != arr.end() && it->name == key) {
+    return &it->rule;
+  }
+  return nullptr;
+}
+
 /* Check for the structured DeviceFirmwareVersion format exposed by
  * second-generation Basler cameras: "p=.../s=.../v=...". */
-bool is_structured_firmware_version(const std::string &fw_version) {
+bool is_structured_firmware_version(std::string_view fw_version) {
   if (fw_version.rfind("p=", 0) != 0) {
     return false;
   }
   const auto s_pos = fw_version.find("/s=");
-  if (s_pos == std::string::npos) {
+  if (s_pos == std::string_view::npos) {
     return false;
   }
   const auto v_pos = fw_version.find("/v=", s_pos + 3);
-  return v_pos != std::string::npos;
+  return v_pos != std::string_view::npos;
 }
 
 /* Camera families (DeviceFamilyName) that belong exclusively to the
- * second-generation platform. */
-const std::unordered_set<std::string> &gen2_exclusive_families() {
-  static const std::unordered_set<std::string> families = {
-      "ace 2",
-      "boost",
-      "racer 2",
-      "racer 2S",
-  };
-  return families;
-}
+ * second-generation platform. Sorted for binary search. */
+constexpr std::array<std::string_view, 4> kGen2ExclusiveFamilies = {
+    "ace 2",
+    "boost",
+    "racer 2",
+    "racer 2S",
+};
+static_assert(is_sorted_names(kGen2ExclusiveFamilies),
+              "kGen2ExclusiveFamilies must be strictly sorted");
 
-/* Features that are always locked when TLParamsLocked is set to 1. */
-const std::unordered_set<std::string> &gen2_tl_always_locked() {
-  static const std::unordered_set<std::string> features = {
-      "Width",
-      "Height",
-      "PixelFormat",
-      "BslMultipleROIColumnsEnable",
-      "BslMultipleROIColumnSize",
-      "BslMultipleROIColumnOffset",
-      "BslMultipleROIRowsEnable",
-      "BslMultipleROIRowSize",
-      "BslMultipleROIRowOffset",
-      "BinningHorizontal",
-      "BinningHorizontalMode",
-      "BinningVertical",
-      "BinningVerticalMode",
-      "ImageCompressionMode",
-      "ImageCompressionRateOption",
-      "BslImageCompressionRatio",
-      "ChunkModeActive",
-      "ChunkEnable",
-      "BslFlatFieldCorrectionMode",
-      "BslScalingFactor",
-      "GenDCStreamingMode",
-      "TestPayloadFormatMode",
-      "UserSetDefault",
-      "UserSetSelector",
-  };
-  return features;
-}
+/* Features that are always locked when TLParamsLocked is set to 1.
+ * Sorted for binary search. */
+constexpr std::array<std::string_view, 24> kGen2TlAlwaysLocked = {
+    "BinningHorizontal",
+    "BinningHorizontalMode",
+    "BinningVertical",
+    "BinningVerticalMode",
+    "BslFlatFieldCorrectionMode",
+    "BslImageCompressionRatio",
+    "BslMultipleROIColumnOffset",
+    "BslMultipleROIColumnSize",
+    "BslMultipleROIColumnsEnable",
+    "BslMultipleROIRowOffset",
+    "BslMultipleROIRowSize",
+    "BslMultipleROIRowsEnable",
+    "BslScalingFactor",
+    "ChunkEnable",
+    "ChunkModeActive",
+    "GenDCStreamingMode",
+    "Height",
+    "ImageCompressionMode",
+    "ImageCompressionRateOption",
+    "PixelFormat",
+    "TestPayloadFormatMode",
+    "UserSetDefault",
+    "UserSetSelector",
+    "Width",
+};
+static_assert(is_sorted_names(kGen2TlAlwaysLocked),
+              "kGen2TlAlwaysLocked must be strictly sorted");
 
 /* Features whose TLParamsLocked dependency depends on runtime/sensor state
  * (e.g. shutter mode or demosaicing/scaling mode) and therefore still require
- * a live TLParamsLocked probe. */
-const std::unordered_set<std::string> &gen2_tl_conditionally_locked() {
-  static const std::unordered_set<std::string> features = {
-      "TriggerMode",          "TriggerSource", "TriggerActivation",
-      "BslDemosaicingMethod", "ReverseX",      "ReverseY",
-  };
-  return features;
-}
+ * a live TLParamsLocked probe. Sorted for binary search. */
+constexpr std::array<std::string_view, 6> kGen2TlConditionallyLocked = {
+    "BslDemosaicingMethod", "ReverseX",    "ReverseY",
+    "TriggerActivation",    "TriggerMode", "TriggerSource",
+};
+static_assert(is_sorted_names(kGen2TlConditionallyLocked),
+              "kGen2TlConditionallyLocked must be strictly sorted");
 
-/* Generic workarounds preserved for first-generation / non-profiled cameras. */
-const std::unordered_map<std::string, GstPylonIntLimitRule> &
-generic_int_rules() {
-  static const std::unordered_map<std::string, GstPylonIntLimitRule> rules = {
-      {"OffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
-      {"OffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
-      {"AutoFunctionROIOffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
-      {"AutoFunctionAOIOffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
-      {"AutoFunctionROIOffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
-      {"AutoFunctionAOIOffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
-      {"AutoFunctionROIWidth", {GstPylonLimitStrategy::kSizeFromSensorWidth}},
-      {"AutoFunctionAOIWidth", {GstPylonLimitStrategy::kSizeFromSensorWidth}},
-      {"AutoFunctionROIHeight", {GstPylonLimitStrategy::kSizeFromSensorHeight}},
-      {"AutoFunctionAOIHeight", {GstPylonLimitStrategy::kSizeFromSensorHeight}},
-      {"AcquisitionBurstFrameCount",
-       {GstPylonLimitStrategy::kFixedRange, 1, 1023}},
-      {"ExposureTime", {GstPylonLimitStrategy::kFixedRange, 1, 10000000}},
-      {"BlackLevel", {GstPylonLimitStrategy::kFixedRange, 0, 4095}},
-      {"GevSCBWR", {GstPylonLimitStrategy::kFixedRange, 0, 100}},
-      {"GevSCBWRA", {GstPylonLimitStrategy::kFixedRange, 1, 512}},
-      {"GevSCPD", {GstPylonLimitStrategy::kFixedRange, 0, 50000000}},
-      {"GevSCFTD", {GstPylonLimitStrategy::kFixedRange, 0, 50000000}},
-  };
-  return rules;
-}
+/* Shared integer limit rules common to both generic and 2nd-gen cameras.
+ * Sorted for binary search. */
+constexpr std::array<RuleEntry<GstPylonIntLimitRule>, 14> kCommonIntRules = {{
+    {"AcquisitionBurstFrameCount",
+     {GstPylonLimitStrategy::kFixedRange, 1, 1023}},
+    {"AutoFunctionAOIHeight", {GstPylonLimitStrategy::kSizeFromSensorHeight}},
+    {"AutoFunctionAOIOffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
+    {"AutoFunctionAOIOffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
+    {"AutoFunctionAOIWidth", {GstPylonLimitStrategy::kSizeFromSensorWidth}},
+    {"AutoFunctionROIHeight", {GstPylonLimitStrategy::kSizeFromSensorHeight}},
+    {"AutoFunctionROIOffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
+    {"AutoFunctionROIOffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
+    {"AutoFunctionROIWidth", {GstPylonLimitStrategy::kSizeFromSensorWidth}},
+    {"GevSCBWR", {GstPylonLimitStrategy::kFixedRange, 0, 100}},
+    {"GevSCBWRA", {GstPylonLimitStrategy::kFixedRange, 1, 512}},
+    {"GevSCPD", {GstPylonLimitStrategy::kFixedRange, 0, 50000000}},
+    {"OffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
+    {"OffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
+}};
+static_assert(is_sorted_rules(kCommonIntRules),
+              "kCommonIntRules must be strictly sorted");
 
-const std::unordered_map<std::string, GstPylonDoubleLimitRule> &
-generic_double_rules() {
-  static const std::unordered_map<std::string, GstPylonDoubleLimitRule> rules =
-      {
-          {"ExposureTime", {GstPylonLimitStrategy::kFixedRange, 1.0, 1.0e7}},
-          {"BlackLevel", {GstPylonLimitStrategy::kFixedRange, 0.0, 4095.0}},
-          {"BslColorAdjustmentHue",
-           {GstPylonLimitStrategy::kFixedRange, -1.0, 1.0}},
-          {"BslColorAdjustmentSaturation",
-           {GstPylonLimitStrategy::kFixedRange, 0.0, 2.0}},
-      };
-  return rules;
-}
+/* Generic-only integer limit rules (overrides / legacy workarounds).
+ * Sorted for binary search. */
+constexpr std::array<RuleEntry<GstPylonIntLimitRule>, 3> kGenericOnlyIntRules =
+    {{
+        {"BlackLevel", {GstPylonLimitStrategy::kFixedRange, 0, 4095}},
+        {"ExposureTime", {GstPylonLimitStrategy::kFixedRange, 1, 10000000}},
+        {"GevSCFTD", {GstPylonLimitStrategy::kFixedRange, 0, 50000000}},
+    }};
+static_assert(is_sorted_rules(kGenericOnlyIntRules),
+              "kGenericOnlyIntRules must be strictly sorted");
 
-/* Integer limit rules for second-generation Basler cameras. */
-const std::unordered_map<std::string, GstPylonIntLimitRule> &gen2_int_rules() {
-  static const std::unordered_map<std::string, GstPylonIntLimitRule> rules = {
-      /* ROI / sensor-derived bounds */
-      {"OffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
-      {"OffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
-      {"AutoFunctionROIOffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
-      {"AutoFunctionAOIOffsetX", {GstPylonLimitStrategy::kOffsetXFromSensor}},
-      {"AutoFunctionROIOffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
-      {"AutoFunctionAOIOffsetY", {GstPylonLimitStrategy::kOffsetYFromSensor}},
-      {"AutoFunctionROIWidth", {GstPylonLimitStrategy::kSizeFromSensorWidth}},
-      {"AutoFunctionAOIWidth", {GstPylonLimitStrategy::kSizeFromSensorWidth}},
-      {"AutoFunctionROIHeight", {GstPylonLimitStrategy::kSizeFromSensorHeight}},
-      {"AutoFunctionAOIHeight", {GstPylonLimitStrategy::kSizeFromSensorHeight}},
-      {"BslShadingCorrectionROIOffsetX",
-       {GstPylonLimitStrategy::kOffsetXFromSensor}},
-      {"BslShadingCorrectionROIWidth",
-       {GstPylonLimitStrategy::kSizeFromSensorWidth}},
+/* Second-generation Basler integer limit rules (additions and overrides over
+ * kCommonIntRules). Sorted for binary search. */
+constexpr std::array<RuleEntry<GstPylonIntLimitRule>, 50> kGen2IntRules = {{
+    {"ActionDeviceKey", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"ActionGroupKey", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"ActionGroupMask", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"ActionQueueSize", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"ActionSelector", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BinningHorizontal", {GstPylonLimitStrategy::kQueryCurrent}},
+    /* Combined binning: BinningVertical range may be locked to
+     * BinningHorizontal's current value, so union with BinningHorizontal. */
+    {"BinningVertical",
+     {GstPylonLimitStrategy::kDerivedFromSiblingBoth, 0, 0,
+      "BinningHorizontal"}},
+    {"BslFlatFieldCorrectionSetIndex", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslFrequencyConverterMultiplier", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslFrequencyConverterPostDivider",
+     {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslFrequencyConverterPreDivider", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslHueRaw", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslPtpPriority1", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslPtpServoLockedThreshold", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslSaturationRaw", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslSerialTransferLength", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslShadingCorrectionROIOffsetX",
+     {GstPylonLimitStrategy::kOffsetXFromSensor}},
+    {"BslShadingCorrectionROIWidth",
+     {GstPylonLimitStrategy::kSizeFromSensorWidth}},
+    {"BslSpatialCorrectionStride", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslTwiTargetAddress", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"BslTwiTransferLength", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"CounterDuration", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"CounterValue", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"CxpConnectionTestErrorCount", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"CxpConnectionTestPacketCount", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"CxpErrorCounterValue", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"DeviceLinkThroughputLimit", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"DigitalShift", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"EncoderDivider", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"EncoderValue", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"GevCurrentDefaultGateway", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"GevCurrentIPAddress", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"GevCurrentSubnetMask", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"GevPersistentDefaultGateway", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"GevPersistentIPAddress", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"GevPersistentSubnetMask", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"GevSCFTD", {GstPylonLimitStrategy::kFixedRange, 0, 4194303}},
+    {"GevSCPSPacketSize", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"HeightMax", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"LUTIndex", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"LUTValue", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"PayloadSize", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"PixelDynamicRangeMax", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"PixelDynamicRangeMin", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"SensorHeight", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"SensorWidth", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"TestPendingAck", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"UserDefinedValue", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"UserOutputValueAll", {GstPylonLimitStrategy::kQueryCurrent}},
+    {"WidthMax", {GstPylonLimitStrategy::kQueryCurrent}},
+}};
+static_assert(is_sorted_rules(kGen2IntRules),
+              "kGen2IntRules must be strictly sorted");
 
-      /* Fixed firmware-wide bounds */
-      {"AcquisitionBurstFrameCount",
-       {GstPylonLimitStrategy::kFixedRange, 1, 1023}},
-      {"GevSCBWR", {GstPylonLimitStrategy::kFixedRange, 0, 100}},
-      {"GevSCBWRA", {GstPylonLimitStrategy::kFixedRange, 1, 512}},
-      {"GevSCPD", {GstPylonLimitStrategy::kFixedRange, 0, 50000000}},
-      {"GevSCFTD", {GstPylonLimitStrategy::kFixedRange, 0, 4194303}},
+/* Shared float limit rules common to both generic and 2nd-gen cameras.
+ * Sorted for binary search. */
+constexpr std::array<RuleEntry<GstPylonDoubleLimitRule>, 4> kCommonDoubleRules =
+    {{
+        {"BlackLevel", {GstPylonLimitStrategy::kFixedRange, 0.0, 4095.0}},
+        {"BslColorAdjustmentHue",
+         {GstPylonLimitStrategy::kFixedRange, -1.0, 1.0}},
+        {"BslColorAdjustmentSaturation",
+         {GstPylonLimitStrategy::kFixedRange, 0.0, 2.0}},
+        {"ExposureTime", {GstPylonLimitStrategy::kFixedRange, 1.0, 1.0e7}},
+    }};
+static_assert(is_sorted_rules(kCommonDoubleRules),
+              "kCommonDoubleRules must be strictly sorted");
 
-      /* Combined binning: BinningVertical range may be locked to
-       * BinningHorizontal's current value, so union with BinningHorizontal. */
-      {"BinningVertical",
-       {GstPylonLimitStrategy::kDerivedFromSiblingBoth, 0, 0,
-        "BinningHorizontal"}},
-
-      /* Static-on-device limits: a single GetMin()/GetMax() read returns the
-       * exact camera-specific bounds with zero permutations. */
-      {"ActionDeviceKey", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"ActionGroupKey", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"ActionGroupMask", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"ActionQueueSize", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"ActionSelector", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BinningHorizontal", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslFlatFieldCorrectionSetIndex",
-       {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslFrequencyConverterMultiplier",
-       {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslFrequencyConverterPostDivider",
-       {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslFrequencyConverterPreDivider",
-       {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslHueRaw", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslPtpPriority1", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslPtpServoLockedThreshold", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslSaturationRaw", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslSerialTransferLength", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslSpatialCorrectionStride", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslTwiTargetAddress", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"BslTwiTransferLength", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"CounterDuration", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"CounterValue", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"CxpConnectionTestErrorCount", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"CxpConnectionTestPacketCount", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"CxpErrorCounterValue", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"DeviceLinkThroughputLimit", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"DigitalShift", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"EncoderDivider", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"EncoderValue", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"GevCurrentDefaultGateway", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"GevCurrentIPAddress", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"GevCurrentSubnetMask", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"GevPersistentDefaultGateway", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"GevPersistentIPAddress", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"GevPersistentSubnetMask", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"GevSCPSPacketSize", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"HeightMax", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"LUTIndex", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"LUTValue", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"PayloadSize", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"PixelDynamicRangeMax", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"PixelDynamicRangeMin", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"SensorHeight", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"SensorWidth", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"TestPendingAck", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"UserDefinedValue", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"UserOutputValueAll", {GstPylonLimitStrategy::kQueryCurrent}},
-      {"WidthMax", {GstPylonLimitStrategy::kQueryCurrent}},
-  };
-  return rules;
-}
-
-/* Float limit rules for second-generation Basler cameras. */
-const std::unordered_map<std::string, GstPylonDoubleLimitRule> &
-gen2_double_rules() {
-  static const std::unordered_map<std::string, GstPylonDoubleLimitRule> rules =
-      {
-          /* Fixed firmware-wide bounds */
-          {"ExposureTime", {GstPylonLimitStrategy::kFixedRange, 1.0, 1.0e7}},
-          {"BlackLevel", {GstPylonLimitStrategy::kFixedRange, 0.0, 4095.0}},
-          {"BslColorAdjustmentHue",
-           {GstPylonLimitStrategy::kFixedRange, -1.0, 1.0}},
-          {"BslColorAdjustmentSaturation",
-           {GstPylonLimitStrategy::kFixedRange, 0.0, 2.0}},
-
-          /* Sibling-derived bounds (upper limit depends on lower limit,
-           * periodic signal delay depends on period) */
-          {"AutoGainUpperLimit",
-           {GstPylonLimitStrategy::kDerivedFromSiblingMin, 0.0, 0.0,
-            "AutoGainLowerLimit"}},
-          {"AutoExposureTimeUpperLimit",
-           {GstPylonLimitStrategy::kDerivedFromSiblingMin, 0.0, 0.0,
-            "AutoExposureTimeLowerLimit"}},
-          {"BslPeriodicSignalDelay",
-           {GstPylonLimitStrategy::kDerivedFromSiblingMax, 0.0, 0.0,
-            "BslPeriodicSignalPeriod"}},
-
-          /* Static-on-device limits */
-          {"AcquisitionLineRate", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"AutoExposureTimeLowerLimit",
-           {GstPylonLimitStrategy::kQueryCurrent}},
-          {"AutoGainLowerLimit", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"AutoTargetBrightness", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BalanceRatio", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslBrightness", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslContrast", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslHDRBeyondRatio", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslHue", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslImageCompressionRatio", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslInputFilterTime", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslInputHoldOffTime", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslLineNoiseReduction", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslLineTimeout", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslNoiseReduction", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslPeriodicSignalPeriod", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslPixelCorrectionBeyond", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslSaturation", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslScalingFactor", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"BslSharpnessEnhancement", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"ColorTransformationValue", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"Gain", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"Gamma", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"TimerDelay", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"TimerDuration", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"TimerTriggerArmDelay", {GstPylonLimitStrategy::kQueryCurrent}},
-          {"TriggerDelay", {GstPylonLimitStrategy::kQueryCurrent}},
-      };
-  return rules;
-}
+/* Second-generation Basler float limit rules (additions over
+ * kCommonDoubleRules). Sorted for binary search. */
+constexpr std::array<RuleEntry<GstPylonDoubleLimitRule>, 30> kGen2DoubleRules =
+    {{
+        {"AcquisitionLineRate", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"AutoExposureTimeLowerLimit", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"AutoExposureTimeUpperLimit",
+         {GstPylonLimitStrategy::kDerivedFromSiblingMin, 0.0, 0.0,
+          "AutoExposureTimeLowerLimit"}},
+        {"AutoGainLowerLimit", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"AutoGainUpperLimit",
+         {GstPylonLimitStrategy::kDerivedFromSiblingMin, 0.0, 0.0,
+          "AutoGainLowerLimit"}},
+        {"AutoTargetBrightness", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BalanceRatio", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslBrightness", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslContrast", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslHDRBeyondRatio", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslHue", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslImageCompressionRatio", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslInputFilterTime", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslInputHoldOffTime", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslLineNoiseReduction", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslLineTimeout", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslNoiseReduction", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslPeriodicSignalDelay",
+         {GstPylonLimitStrategy::kDerivedFromSiblingMax, 0.0, 0.0,
+          "BslPeriodicSignalPeriod"}},
+        {"BslPeriodicSignalPeriod", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslPixelCorrectionBeyond", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslSaturation", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslScalingFactor", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"BslSharpnessEnhancement", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"ColorTransformationValue", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"Gain", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"Gamma", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"TimerDelay", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"TimerDuration", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"TimerTriggerArmDelay", {GstPylonLimitStrategy::kQueryCurrent}},
+        {"TriggerDelay", {GstPylonLimitStrategy::kQueryCurrent}},
+    }};
+static_assert(is_sorted_rules(kGen2DoubleRules),
+              "kGen2DoubleRules must be strictly sorted");
 
 template <class P, class T>
 void widen_to_include_current(P &param, T &min_val, T &max_val) {
@@ -316,7 +330,7 @@ void widen_to_include_current(P &param, T &min_val, T &max_val) {
 GstPylonDeviceProfile gst_pylon_detect_device_profile(
     const std::string &device_family_name,
     const std::string &device_firmware_version) {
-  if (gen2_exclusive_families().count(device_family_name) > 0) {
+  if (contains_sorted(kGen2ExclusiveFamilies, device_family_name)) {
     return GstPylonDeviceProfile::kBaslerGen2;
   }
 
@@ -372,11 +386,11 @@ GstPylonTlLockBehavior gst_pylon_prior_tl_lock_behavior(
     return GstPylonTlLockBehavior::kUnknown;
   }
 
-  if (gen2_tl_always_locked().count(feature_name) > 0) {
+  if (contains_sorted(kGen2TlAlwaysLocked, feature_name)) {
     return GstPylonTlLockBehavior::kLockedPlaying;
   }
 
-  if (gen2_tl_conditionally_locked().count(feature_name) > 0) {
+  if (contains_sorted(kGen2TlConditionallyLocked, feature_name)) {
     return GstPylonTlLockBehavior::kUnknown;
   }
 
@@ -385,24 +399,27 @@ GstPylonTlLockBehavior gst_pylon_prior_tl_lock_behavior(
 
 GstPylonIntLimitRule gst_pylon_prior_int_limit_rule(
     GstPylonDeviceProfile profile, const std::string &feature_name) {
-  const auto &table = (profile == GstPylonDeviceProfile::kBaslerGen2)
-                          ? gen2_int_rules()
-                          : generic_int_rules();
-  const auto it = table.find(feature_name);
-  if (it != table.end()) {
-    return it->second;
+  const GstPylonIntLimitRule *rule =
+      (profile == GstPylonDeviceProfile::kBaslerGen2)
+          ? find_sorted_rule(kGen2IntRules, feature_name)
+          : find_sorted_rule(kGenericOnlyIntRules, feature_name);
+  if (!rule) {
+    rule = find_sorted_rule(kCommonIntRules, feature_name);
   }
-  return GstPylonIntLimitRule{};
+  return rule ? *rule : GstPylonIntLimitRule{};
 }
 
 GstPylonDoubleLimitRule gst_pylon_prior_double_limit_rule(
     GstPylonDeviceProfile profile, const std::string &feature_name) {
-  const auto &table = (profile == GstPylonDeviceProfile::kBaslerGen2)
-                          ? gen2_double_rules()
-                          : generic_double_rules();
-  const auto it = table.find(feature_name);
-  if (it != table.end()) {
-    return it->second;
+  if (profile == GstPylonDeviceProfile::kBaslerGen2) {
+    if (const GstPylonDoubleLimitRule *rule =
+            find_sorted_rule(kGen2DoubleRules, feature_name)) {
+      return *rule;
+    }
+  }
+  if (const GstPylonDoubleLimitRule *rule =
+          find_sorted_rule(kCommonDoubleRules, feature_name)) {
+    return *rule;
   }
   return GstPylonDoubleLimitRule{};
 }
